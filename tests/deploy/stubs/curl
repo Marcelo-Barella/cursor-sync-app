@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${STUB_STATE:?}
+printf '%s\n' "curl $*" >>"$state/calls.log"
+
+body=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o) body=$2; shift 2 ;;
+    --max-time) shift 2 ;;
+    --) url=$2; shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+
+case $url in
+  */health)
+    id=$(cat "$state/containers/api")
+    sha=${id#sha256:api-}
+    if [[ $sha == "${STUB_API_BROKEN_SHA:-}" ]] || [[ -n ${STUB_API_BROKEN_AFTER_UP:-} && -f $state/up_called ]]; then
+      echo "curl: (7) Failed to connect" >&2
+      exit 7
+    fi
+    printf '{"status":"ok","version":"0.1.0","gitSha":"%s"}' "$sha"
+    ;;
+  *)
+    id=$(cat "$state/containers/web")
+    printf '<!doctype html><html><head><script type="module" crossorigin src="/assets/index-%s.js"></script></head></html>\n' \
+      "${id#sha256:web-}" >"${body:-/dev/stdout}"
+    ;;
+esac

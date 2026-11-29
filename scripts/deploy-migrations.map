@@ -1,0 +1,17 @@
+001_schema.sql                  table   public.users
+001_schema.sql                  table   public.configs
+002_login_codes.sql             table   public.login_codes
+002_login_codes.sql             index   public.login_codes_expires_at_idx
+003_email_verification.sql      column  public.users.email_verified_at
+003_email_verification.sql      table   public.email_verification_tokens
+003_email_verification.sql      index   public.email_verification_tokens_user_id_idx
+003_email_verification.sql      index   public.email_verification_tokens_expires_at_idx
+004_e2e_keys.sql                table   public.user_key_material
+004_e2e_keys.sql                table   public.key_fetch_audit
+004_e2e_keys.sql                index   public.key_fetch_audit_user_fetched_at_idx
+004_e2e_keys.sql                index   public.key_fetch_audit_ip_fetched_at_idx
+004_e2e_keys.sql                column  public.configs.manifest_ciphertext
+004_e2e_keys.sql                column  public.configs.manifest_version
+005_revoked_session_tokens.sql  table   public.revoked_session_tokens
+005_revoked_session_tokens.sql  index   public.revoked_session_tokens_user_id_idx
+005_revoked_session_tokens.sql  index   public.revoked_session_tokens_expires_at_idx

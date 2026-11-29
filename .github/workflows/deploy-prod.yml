@@ -1,0 +1,226 @@
+name: Deploy production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PUBLIC_API_URL: https://api.cursor-sync.com
+  PUBLIC_WEB_URL: https://cursor-sync.com
+
+jobs:
+  resolve:
+    name: Resolve target commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      short: ${{ steps.target.outputs.short }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: target
+        env:
+          GITHUB_SHA_TO_DEPLOY: ${{ github.sha }}
+        run: |
+          sha=$GITHUB_SHA_TO_DEPLOY
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::github.sha is not a full lowercase 40-hex commit SHA"
+            exit 1
+          fi
+          if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            echo "::error::$sha is not a commit in this repository"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$sha is not reachable from origin/main"
+            exit 1
+          fi
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >>"$GITHUB_OUTPUT"
+          echo "Deploy target: $sha"
+
+  api-tests:
+    name: API tests
+    needs: resolve
+    uses: ./.github/workflows/api-tests.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  web-build:
+    name: Web build
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Type-check and build web (tsc + vite)
+        env:
+          VITE_API_URL: ${{ env.PUBLIC_API_URL }}
+        run: npm run build -w @cursor-sync/web
+
+  deploy:
+    name: Deploy to production (Contabo)
+    needs: [resolve, api-tests, web-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: production-contabo
+      url: https://cursor-sync.com
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    env:
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+      TARGET_SHORT: ${{ needs.resolve.outputs.short }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Record public state before deploy
+        id: before
+        run: scripts/deploy-public-check.sh snapshot | tee -a "$GITHUB_OUTPUT"
+
+      - name: Write SSH key and known_hosts
+        env:
+          CONTABO_SSH_KEY: ${{ secrets.CONTABO_SSH_KEY }}
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
+          CONTABO_KNOWN_HOSTS: ${{ secrets.CONTABO_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          for name in CONTABO_SSH_KEY CONTABO_HOST CONTABO_PORT CONTABO_USER CONTABO_KNOWN_HOSTS; do
+            if [[ -z ${!name} ]]; then
+              echo "::error::secret $name is not set in the production-contabo environment"
+              exit 1
+            fi
+          done
+          if [[ ! $CONTABO_HOST =~ ^[A-Za-z0-9.:-]+$ || ! $CONTABO_PORT =~ ^[0-9]{1,5}$ || ! $CONTABO_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::CONTABO_HOST, CONTABO_PORT or CONTABO_USER has an invalid format"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/contabo-ssh"
+          printf '%s\n' "$CONTABO_SSH_KEY" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/id_deploy"
+          printf '%s\n' "$CONTABO_KNOWN_HOSTS" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/known_hosts"
+          ssh-keygen -y -f "$RUNNER_TEMP/contabo-ssh/id_deploy" >/dev/null
+
+      - name: Deploy over SSH
+        id: deploy
+        env:
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
+        run: |
+          if [[ ! $TARGET_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::refusing to send a non-SHA request"
+            exit 1
+          fi
+          ssh_dir=$RUNNER_TEMP/contabo-ssh
+          status=0
+          ssh -i "$ssh_dir/id_deploy" -p "$CONTABO_PORT" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "$CONTABO_USER@$CONTABO_HOST" "deploy $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
+          case $status in
+            0) message="deploy succeeded" ;;
+            1) message="deploy-prod.sh: failed in preflight, the migration plan or a deploy step, and was rolled back to the previous release" ;;
+            3) message="deploy-prod.sh: deploy failed AND the automatic rollback failed; manual intervention required (docs/deploy-prod.md)" ;;
+            10) message="deploy-prod.sh: refused its inputs (settings, DEPLOY_SHA, PREV_SHA or HEAD check) before any change; the wrapper's checkout of the target remains" ;;
+            11) message="deploy-prod.sh: another deploy-prod.sh run holds the deploy lock; nothing was modified" ;;
+            64) message="wrapper: bad command (expected 'deploy <40-hex sha>'); nothing was modified" ;;
+            65) message="wrapper: SHA is unknown or not on origin/main; nothing was modified" ;;
+            66) message="wrapper: scripts/deploy-prod.sh is missing at that SHA; nothing was modified" ;;
+            75) message="wrapper: another deploy holds the wrapper lock; nothing was modified" ;;
+            255) message="ssh: connection, authentication or host key verification failed; nothing was run" ;;
+            *) message="unexpected exit code $status from the server; inspect the log above" ;;
+          esac
+          echo "exit_code=$status" >>"$GITHUB_OUTPUT"
+          echo "message=$message" >>"$GITHUB_OUTPUT"
+          if ((status != 0)); then
+            echo "::error::exit $status: $message"
+          fi
+          exit "$status"
+
+      - name: Collect deploy outputs
+        id: result
+        if: always() && steps.deploy.outcome != 'skipped'
+        run: |
+          touch "$RUNNER_TEMP/deploy.log"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_applied|migrations_skipped|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Public smoke test
+        id: smoke
+        env:
+          NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          OLD_BUNDLE: ${{ steps.before.outputs.bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
+        run: scripts/deploy-public-check.sh verify "$TARGET_SHORT" "$NEW_BUNDLE" "$OLD_BUNDLE" "$WEB_CHANGED"
+
+      - name: Job summary
+        if: always()
+        env:
+          PUBLIC_SHA_BEFORE: ${{ steps.before.outputs.git_sha }}
+          PUBLIC_BUNDLE_BEFORE: ${{ steps.before.outputs.bundle }}
+          OLD_SHA: ${{ steps.result.outputs.old_sha }}
+          NEW_SHA: ${{ steps.result.outputs.new_sha }}
+          OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
+          NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
+          MIGRATIONS_APPLIED: ${{ steps.result.outputs.migrations_applied }}
+          MIGRATIONS_SKIPPED: ${{ steps.result.outputs.migrations_skipped }}
+          BACKUP_PATH: ${{ steps.result.outputs.backup_path }}
+          ROLLBACK: ${{ steps.result.outputs.rollback }}
+          RESULT: ${{ steps.result.outputs.result }}
+          SERVER_LOG: ${{ steps.result.outputs.log_file }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          DEPLOY_EXIT_CODE: ${{ steps.deploy.outputs.exit_code }}
+          DEPLOY_MESSAGE: ${{ steps.deploy.outputs.message }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "## Production deploy ${TARGET_SHORT}"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Deploy exit code | ${DEPLOY_EXIT_CODE:-n/a} |"
+            echo "| Deploy result | ${DEPLOY_MESSAGE:-deploy step did not run (step: ${DEPLOY_OUTCOME:-n/a})} |"
+            echo "| Requested SHA | \`${TARGET_SHA}\` |"
+            echo "| Previous checkout SHA | \`${OLD_SHA:-n/a}\` |"
+            echo "| Deployed SHA | \`${NEW_SHA:-not deployed}\` |"
+            echo "| Public gitSha before | \`${PUBLIC_SHA_BEFORE:-n/a}\` |"
+            echo "| Web bundle before | \`${OLD_BUNDLE:-${PUBLIC_BUNDLE_BEFORE:-n/a}}\` |"
+            echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
+            echo "| db/init files applied | ${MIGRATIONS_APPLIED:-n/a} |"
+            echo "| db/init files skipped by precheck | ${MIGRATIONS_SKIPPED:-n/a} |"
+            echo "| Backup path (server) | \`${BACKUP_PATH:-n/a}\` |"
+            echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
+            echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
+            echo "| Public smoke test | ${SMOKE_OUTCOME:-n/a} |"
+            echo "| Server log | \`${SERVER_LOG:-n/a}\` |"
+            if [[ $SMOKE_OUTCOME == failure ]]; then
+              echo
+              echo "Public smoke failed after a successful server-side deploy. See docs/deploy-prod.md (rollback) to return to \`${OLD_SHA}\`."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/contabo-ssh"

@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${STUB_STATE:?}
+readonly project=cursor-sync-prod
+printf '%s\n' "docker $*" >>"$state/calls.log"
+
+tag_get() {
+  awk -F'\t' -v ref="$1" '$1 == ref { id = $2 } END { if (id == "") exit 1; print id }' "$state/tags.tsv"
+}
+
+tag_set() {
+  awk -F'\t' -v ref="$1" '$1 != ref' "$state/tags.tsv" >"$state/tags.tmp"
+  printf '%s\t%s\n' "$1" "$2" >>"$state/tags.tmp"
+  mv "$state/tags.tmp" "$state/tags.tsv"
+}
+
+resolve_image() {
+  if [[ $1 == sha256:* ]]; then
+    printf '%s\n' "$1"
+  else
+    tag_get "$1"
+  fi
+}
+
+env_git_sha() {
+  sed -n 's/^GIT_SHA=//p' .env | tail -n1
+}
+
+web_html() {
+  printf '<!doctype html><html><head>\n'
+  printf '<script type="module" crossorigin src="/assets/index-%s.js"></script>\n' "$1"
+  printf '<link rel="stylesheet" href="/assets/index-%s.css"></head></html>\n' "$1"
+}
+
+answer_precheck() {
+  local line object
+  while IFS= read -r line; do
+    case $line in
+      *pg_tables*) object="table ${line#*schemaname = \'}"; object=${object%%\'*}.${line#*tablename = \'} ;;
+      *pg_indexes*) object="index ${line#*schemaname = \'}"; object=${object%%\'*}.${line#*indexname = \'} ;;
+      *information_schema.columns*)
+        object="column ${line#*table_schema = \'}"
+        object=${object%%\'*}.${line#*table_name = \'}
+        object=${object%%\'*}.${line#*column_name = \'}
+        ;;
+      *) continue ;;
+    esac
+    object=${object%%\'*}
+    if grep -qxF -- "$object" "$state/objects.txt"; then echo t; else echo f; fi
+  done
+}
+
+record_created_objects() {
+  local input=$1 kind object name
+  while read -r _ kind object; do
+    name=${object##*.}
+    case $kind in
+      table | index) [[ $input =~ (TABLE|INDEX)\ (IF\ NOT\ EXISTS\ )?${name}[[:space:]\(] ]] || continue ;;
+      column) [[ $input =~ ADD\ COLUMN\ (IF\ NOT\ EXISTS\ )?${name}[[:space:]] ]] || continue ;;
+    esac
+    grep -qxF -- "$kind $object" "$state/objects.txt" || printf '%s %s\n' "$kind" "$object" >>"$state/objects.txt"
+  done <scripts/deploy-migrations.map
+}
+
+handle_psql() {
+  local input
+  input=$(cat)
+  if [[ $input == "BEGIN READ ONLY;"* ]]; then
+    printf '%s\n' "$input" >>"$state/precheck-input.log"
+    answer_precheck <<<"$input"
+    return 0
+  fi
+  printf '%s\n' "$input" >>"$state/psql-input.log"
+  if [[ -n ${STUB_MIGRATION_FAIL:-} && $input == *"$STUB_MIGRATION_FAIL"* ]]; then
+    echo "ERROR:  stub migration failure" >&2
+    exit 3
+  fi
+  if [[ -z ${STUB_MIGRATION_NOOP:-} ]]; then
+    record_created_objects "$input"
+  fi
+}
+
+compose() {
+  local sub svc
+  while [[ $1 == -f || $1 == -p ]]; do
+    if [[ $1 == -p && $2 != "$project" ]]; then
+      echo "stub: unexpected compose project $2" >&2
+      exit 1
+    fi
+    shift 2
+  done
+  sub=$1
+  shift
+  case $sub in
+    version) echo "Docker Compose version v2.stub" ;;
+    config)
+      [[ $1 == --images ]] || { echo "stub: config $*" >&2; exit 1; }
+      printf '%s\n' "${STUB_COMPOSE_API_IMAGE:-$project-api}" "$project-web" postgres:16-alpine
+      ;;
+    ps)
+      [[ $1 == -q ]] && shift
+      if [[ -f $state/containers/$1 ]]; then echo "$project-$1-1"; fi
+      ;;
+    port)
+      case $1 in
+        api) echo "${STUB_API_PUBLISHED:-127.0.0.1:8110}" ;;
+        web) echo "${STUB_WEB_PUBLISHED:-127.0.0.1:3110}" ;;
+      esac
+      ;;
+    exec)
+      [[ $1 == -T ]] && shift
+      svc=$1
+      shift
+      if [[ $svc != postgres ]]; then
+        echo "stub: exec into unexpected service $svc" >&2
+        exit 1
+      fi
+      case $1 in
+        pg_restore) cat >/dev/null ;;
+        sh)
+          if [[ $3 == *pg_dump* ]]; then
+            printf 'PGDMP-stub-dump\n'
+          else
+            handle_psql
+          fi
+          ;;
+        *) echo "stub: unexpected exec $*" >&2; exit 1 ;;
+      esac
+      ;;
+    build)
+      if [[ -n ${STUB_BUILD_FAIL:-} ]]; then
+        echo "stub: build failed" >&2
+        exit 1
+      fi
+      local sha key
+      sha=$(env_git_sha)
+      for svc in "$@"; do
+        case $svc in
+          api) tag_set "$project-api" "sha256:api-$sha" ;;
+          web)
+            key=$sha
+            if [[ -n ${STUB_WEB_SAME_BUNDLE:-} ]]; then
+              key=$(cat "$state/containers/web")
+              key=${key#sha256:web-}
+            fi
+            tag_set "$project-web" "sha256:web-$key"
+            ;;
+          *) echo "stub: build of unexpected service $svc" >&2; exit 1 ;;
+        esac
+      done
+      ;;
+    up)
+      touch "$state/up_called"
+      for svc in "$@"; do
+        case $svc in
+          -*) ;;
+          api | web) tag_get "$project-$svc" >"$state/containers/$svc" ;;
+          *) echo "stub: up of unexpected service $svc" >&2; exit 1 ;;
+        esac
+      done
+      ;;
+    *) echo "stub: unsupported compose subcommand $sub" >&2; exit 1 ;;
+  esac
+}
+
+case $1 in
+  compose) shift; compose "$@" ;;
+  info) echo "$state" ;;
+  inspect)
+    format=$3
+    svc=${4#"$project"-}
+    svc=${svc%-1}
+    case $format in
+      '{{.State.Running}}') echo true ;;
+      '{{.Name}}') echo "/${STUB_CONTAINER_PREFIX:-$project}-$svc-1" ;;
+      '{{.Config.Image}}') echo "$project-$svc" ;;
+      '{{.Image}}') cat "$state/containers/$svc" ;;
+      *com.docker.compose.project.working_dir*) echo "${STUB_WORKING_DIR:?}" ;;
+      *) echo "stub: inspect format $format" >&2; exit 1 ;;
+    esac
+    ;;
+  tag) tag_set "$3" "$(resolve_image "$2")" ;;
+  run)
+    ref=""
+    for arg in "$@"; do
+      if [[ $arg == "$project"-* ]]; then ref=$arg; fi
+    done
+    id=$(tag_get "$ref")
+    web_html "${id#sha256:web-}"
+    ;;
+  image)
+    case $2 in
+      inspect) tag_get "$5" ;;
+      ls) awk -F'\t' -v repo="$5" 'index($1, repo ":") == 1 { print substr($1, length(repo) + 2) }' "$state/tags.tsv" | sort -r ;;
+      rm) awk -F'\t' -v ref="$3" '$1 != ref' "$state/tags.tsv" >"$state/tags.tmp" && mv "$state/tags.tmp" "$state/tags.tsv" ;;
+      prune) ;;
+      *) echo "stub: image $2" >&2; exit 1 ;;
+    esac
+    ;;
+  *) echo "stub: unsupported docker command $1" >&2; exit 1 ;;
+esac

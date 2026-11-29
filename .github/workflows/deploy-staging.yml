@@ -1,0 +1,193 @@
+name: Deploy staging web
+
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  STAGING_API_URL: https://api-staging.cursor-sync.com
+
+jobs:
+  resolve:
+    name: Resolve target commit
+    if: github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      short: ${{ steps.target.outputs.short }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: target
+        env:
+          GITHUB_SHA_TO_DEPLOY: ${{ github.sha }}
+        run: |
+          sha=$GITHUB_SHA_TO_DEPLOY
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::github.sha is not a full lowercase 40-hex commit SHA"
+            exit 1
+          fi
+          if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            echo "::error::$sha is not a commit in this repository"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$sha" origin/staging; then
+            echo "::error::$sha is not reachable from origin/staging"
+            exit 1
+          fi
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >>"$GITHUB_OUTPUT"
+          echo "Deploy target: $sha"
+
+  api-tests:
+    name: API tests
+    needs: resolve
+    uses: ./.github/workflows/api-tests.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  web-build:
+    name: Web build
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Type-check and build web (tsc + vite)
+        env:
+          VITE_API_URL: ${{ env.STAGING_API_URL }}
+        run: npm run build -w @cursor-sync/web
+
+  deploy:
+    name: Deploy staging web (Contabo)
+    needs: [resolve, api-tests, web-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: staging-contabo
+    concurrency:
+      group: deploy-staging-web
+      cancel-in-progress: false
+    env:
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+      TARGET_SHORT: ${{ needs.resolve.outputs.short }}
+    steps:
+      - name: Write SSH key and known_hosts
+        env:
+          CONTABO_SSH_KEY: ${{ secrets.CONTABO_SSH_KEY }}
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
+          CONTABO_KNOWN_HOSTS: ${{ secrets.CONTABO_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          for name in CONTABO_SSH_KEY CONTABO_HOST CONTABO_PORT CONTABO_USER CONTABO_KNOWN_HOSTS; do
+            if [[ -z ${!name} ]]; then
+              echo "::error::secret $name is not set in the staging-contabo environment"
+              exit 1
+            fi
+          done
+          if [[ ! $CONTABO_HOST =~ ^[A-Za-z0-9.:-]+$ || ! $CONTABO_PORT =~ ^[0-9]{1,5}$ || ! $CONTABO_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::CONTABO_HOST, CONTABO_PORT or CONTABO_USER has an invalid format"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/contabo-ssh"
+          printf '%s\n' "$CONTABO_SSH_KEY" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/id_deploy"
+          printf '%s\n' "$CONTABO_KNOWN_HOSTS" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/known_hosts"
+          ssh-keygen -y -f "$RUNNER_TEMP/contabo-ssh/id_deploy" >/dev/null
+
+      - name: Deploy over SSH
+        id: deploy
+        env:
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
+        run: |
+          if [[ ! $TARGET_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::refusing to send a non-SHA request"
+            exit 1
+          fi
+          ssh_dir=$RUNNER_TEMP/contabo-ssh
+          status=0
+          ssh -i "$ssh_dir/id_deploy" -p "$CONTABO_PORT" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "$CONTABO_USER@$CONTABO_HOST" "deploy-staging $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
+          case $status in
+            0) message="staging web deploy succeeded" ;;
+            1) message="deploy-staging.sh: failed in preflight, the build/up or the served-bundle check, and was rolled back to the previous release" ;;
+            3) message="deploy-staging.sh: deploy failed AND the automatic rollback failed; manual intervention required (docs/deploy-prod.md, staging web)" ;;
+            10) message="deploy-staging.sh: refused its inputs (settings, DEPLOY_MODE, DEPLOY_SHA, PREV_SHA, HEAD or compose.staging-web.yml check) before any change; the wrapper's checkout of the target remains" ;;
+            11) message="deploy-staging.sh: another deploy-staging.sh run holds the deploy lock; nothing was modified" ;;
+            64) message="wrapper: bad command (expected 'deploy-staging <40-hex sha>' for this key); nothing was modified" ;;
+            65) message="wrapper: unknown sha or not on the deploy branch; nothing was modified" ;;
+            66) message="wrapper: the deploy script is missing at that SHA; nothing was modified" ;;
+            75) message="wrapper: another deploy holds the wrapper lock; nothing was modified" ;;
+            255) message="ssh: connection, authentication or host key verification failed; nothing was run" ;;
+            *) message="unexpected exit code $status from the server; inspect the log above" ;;
+          esac
+          echo "exit_code=$status" >>"$GITHUB_OUTPUT"
+          echo "message=$message" >>"$GITHUB_OUTPUT"
+          if ((status != 0)); then
+            echo "::error::exit $status: $message"
+          fi
+          exit "$status"
+
+      - name: Collect deploy outputs
+        id: result
+        if: always() && steps.deploy.outcome != 'skipped'
+        run: |
+          touch "$RUNNER_TEMP/deploy.log"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_bundle|target_sha|new_bundle|web_changed|new_sha|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        env:
+          OLD_SHA: ${{ steps.result.outputs.old_sha }}
+          NEW_SHA: ${{ steps.result.outputs.new_sha }}
+          OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
+          NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
+          ROLLBACK: ${{ steps.result.outputs.rollback }}
+          RESULT: ${{ steps.result.outputs.result }}
+          SERVER_LOG: ${{ steps.result.outputs.log_file }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          DEPLOY_EXIT_CODE: ${{ steps.deploy.outputs.exit_code }}
+          DEPLOY_MESSAGE: ${{ steps.deploy.outputs.message }}
+        run: |
+          {
+            echo "## Staging web deploy ${TARGET_SHORT}"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Deploy exit code | ${DEPLOY_EXIT_CODE:-n/a} |"
+            echo "| Deploy result | ${DEPLOY_MESSAGE:-deploy step did not run (step: ${DEPLOY_OUTCOME:-n/a})} |"
+            echo "| Requested SHA | \`${TARGET_SHA}\` |"
+            echo "| Previous checkout SHA | \`${OLD_SHA:-n/a}\` |"
+            echo "| Deployed SHA | \`${NEW_SHA:-not deployed}\` |"
+            echo "| Web bundle before | \`${OLD_BUNDLE:-n/a}\` |"
+            echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
+            echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
+            echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
+            echo "| Server log | \`${SERVER_LOG:-n/a}\` |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/contabo-ssh"
