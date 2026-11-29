@@ -5,6 +5,7 @@ umask 027
 export LC_ALL=C TZ=UTC
 
 readonly SHORT_SHA_LENGTH=7
+readonly COMPOSE_PROJECT=cursor-sync-prod
 readonly API_SERVICE=api
 readonly WEB_SERVICE=web
 readonly DB_SERVICE=postgres
@@ -12,10 +13,13 @@ readonly API_CONTAINER_PORT=8100
 readonly WEB_CONTAINER_PORT=80
 readonly WEB_INDEX_PATH=/usr/share/nginx/html/index.html
 readonly MIGRATIONS_DIR=db/init
+readonly MIGRATION_MAP=scripts/deploy-migrations.map
 readonly MIGRATION_SESSION_SETTINGS="SET lock_timeout = '15s';
 SET client_min_messages = warning;"
 readonly HEALTH_POLL_SECONDS=2
 readonly SHA_RE='^[0-9a-f]{40}$'
+readonly MIGRATION_NAME_RE='^[0-9]{3}_[a-z0-9_]+\.sql$'
+readonly IDENT_RE='[a-z_][a-z0-9_]*'
 readonly BACKUP_PREFIX=cursor-sync-prod-
 readonly BACKUP_NAME_RE='^cursor-sync-prod-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}$'
 readonly LOCAL_URL_RE='^https?://[^/]+:[0-9]+$'
@@ -23,6 +27,10 @@ readonly BUNDLE_RE='/assets/index-[A-Za-z0-9_-]+\.js'
 readonly PG_TARGET_ARGS="-U \"\${POSTGRES_USER:-postgres}\" -d \"\${POSTGRES_DB:-\${POSTGRES_USER:-postgres}}\""
 readonly PSQL_IN_CONTAINER="exec psql -X -q -v ON_ERROR_STOP=1 $PG_TARGET_ARGS \"\$@\""
 readonly PG_DUMP_IN_CONTAINER="exec pg_dump $PG_TARGET_ARGS --format=custom --compress=0"
+readonly EXIT_ROLLED_BACK=1
+readonly EXIT_ROLLBACK_FAILED=3
+readonly EXIT_REFUSED=10
+readonly EXIT_LOCKED=11
 
 DEPLOY_COMPOSE_FILE=${DEPLOY_COMPOSE_FILE:-docker-compose.prod.yml}
 BACKUP_DIR=${BACKUP_DIR:-${HOME:?}/backups}
@@ -41,7 +49,6 @@ PREV_SHORT=""
 OLD_HEALTH_SHA=""
 OLD_BUNDLE=""
 NEW_BUNDLE=""
-PROJECT=""
 API_REF=""
 WEB_REF=""
 API_OLD_IMAGE=""
@@ -57,6 +64,8 @@ ROLLBACK_ARMED=0
 ENV_CHANGED=0
 IMAGES_TOUCHED=0
 UP_ATTEMPTED=0
+declare -A PRECHECKS=()
+declare -a MIGRATIONS_TO_APPLY=()
 
 log() {
   printf '[deploy] %s\n' "$*" >&2
@@ -64,7 +73,12 @@ log() {
 
 die() {
   log "ERROR: $*"
-  exit 1
+  exit "$EXIT_ROLLED_BACK"
+}
+
+refuse() {
+  log "REFUSED: $*"
+  exit "$EXIT_REFUSED"
 }
 
 output() {
@@ -73,8 +87,8 @@ output() {
 
 require_positive_int() {
   if [[ ! $2 =~ ^[1-9][0-9]*$ ]]; then
-    printf '%s must be a positive integer (got %q)\n' "$1" "$2" >&2
-    exit 1
+    printf '[deploy] REFUSED: %s must be a positive integer (got %q)\n' "$1" "$2" >&2
+    exit "$EXIT_REFUSED"
   fi
 }
 
@@ -84,8 +98,12 @@ validate_settings() {
   require_positive_int HEALTH_TIMEOUT_SECONDS "$HEALTH_TIMEOUT_SECONDS"
   require_positive_int ROLLBACK_IMAGE_KEEP "$ROLLBACK_IMAGE_KEEP"
   if [[ ! $API_LOCAL_URL =~ $LOCAL_URL_RE || ! $WEB_LOCAL_URL =~ $LOCAL_URL_RE ]]; then
-    printf 'API_LOCAL_URL and WEB_LOCAL_URL must look like http://host:port\n' >&2
-    exit 1
+    printf '[deploy] REFUSED: API_LOCAL_URL and WEB_LOCAL_URL must look like http://host:port\n' >&2
+    exit "$EXIT_REFUSED"
+  fi
+  if [[ -n ${DEPLOY_LOG:-} && $DEPLOY_LOG != /* ]]; then
+    printf '[deploy] REFUSED: DEPLOY_LOG must be an absolute path\n' >&2
+    exit "$EXIT_REFUSED"
   fi
 }
 
@@ -97,8 +115,12 @@ timestamp_lines() {
 }
 
 start_logging() {
-  mkdir -p -- "$LOG_DIR"
-  LOG_FILE="$LOG_DIR/$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-deploy-$$.log"
+  if [[ -n ${DEPLOY_LOG:-} ]]; then
+    LOG_FILE=$DEPLOY_LOG
+  else
+    LOG_FILE="$LOG_DIR/$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-deploy-$$.log"
+  fi
+  mkdir -p -- "${LOG_FILE%/*}"
   exec > >(timestamp_lines | tee -p -a -- "$LOG_FILE") 2>&1
   LOG_PID=$!
   WORK_DIR=$(mktemp -d)
@@ -114,33 +136,37 @@ finish_logging() {
 validate_contract() {
   local head
   if [[ $# -ne 1 || ! $1 =~ $SHA_RE ]]; then
-    die "usage: deploy-prod.sh <40-hex sha>"
+    refuse "usage: deploy-prod.sh <40-hex sha>"
   fi
   TARGET_SHA=$1
   TARGET_SHORT=${1:0:SHORT_SHA_LENGTH}
+  if [[ ${DEPLOY_SHA:-} != "$TARGET_SHA" ]]; then
+    refuse "DEPLOY_SHA (${DEPLOY_SHA:-unset}) must be set by the wrapper and equal the sha argument $TARGET_SHA"
+  fi
   if [[ ! ${PREV_SHA:-} =~ $SHA_RE ]]; then
-    die "PREV_SHA must be set by the wrapper to the previous 40-hex HEAD"
+    refuse "PREV_SHA must be set by the wrapper to the previous 40-hex HEAD"
   fi
   PREV_SHORT=${PREV_SHA:0:SHORT_SHA_LENGTH}
   if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    die "must run from the production git checkout"
+    refuse "must run from the production git checkout"
   fi
   if ! git cat-file -e "$PREV_SHA^{commit}" 2>/dev/null; then
-    die "PREV_SHA $PREV_SHA is not a commit in this checkout"
+    refuse "PREV_SHA $PREV_SHA is not a commit in this checkout"
   fi
   head=$(git rev-parse HEAD)
   if [[ $head != "$TARGET_SHA" ]]; then
-    die "HEAD is $head but the requested sha is $TARGET_SHA; the wrapper must check it out first"
+    refuse "HEAD is $head but DEPLOY_SHA is $TARGET_SHA; the wrapper must check it out first"
   fi
   if [[ ! -f $DEPLOY_COMPOSE_FILE || ! -f .env ]]; then
-    die "$PWD must contain $DEPLOY_COMPOSE_FILE and .env"
+    refuse "$PWD must contain $DEPLOY_COMPOSE_FILE and .env"
   fi
 }
 
 acquire_lock() {
   exec {LOCK_FD}>>"$LOCK_FILE"
   if ! flock -n "$LOCK_FD"; then
-    die "another deploy holds $LOCK_FILE"
+    log "REFUSED: another deploy-prod.sh holds $LOCK_FILE"
+    exit "$EXIT_LOCKED"
   fi
 }
 
@@ -154,15 +180,11 @@ require_commands() {
 }
 
 compose() {
-  docker compose -f "$DEPLOY_COMPOSE_FILE" "$@"
+  docker compose -p "$COMPOSE_PROJECT" -f "$DEPLOY_COMPOSE_FILE" "$@"
 }
 
 db_psql() {
   compose exec -T "$DB_SERVICE" sh -c "$PSQL_IN_CONTAINER" psql "$@"
-}
-
-url_port() {
-  printf '%s\n' "${1##*:}"
 }
 
 image_repo() {
@@ -171,6 +193,15 @@ image_repo() {
     printf '%s\n' "${1%:*}"
   else
     printf '%s\n' "$1"
+  fi
+}
+
+image_with_tag() {
+  local last=${1##*/}
+  if [[ $last == *:* ]]; then
+    printf '%s\n' "$1"
+  else
+    printf '%s:latest\n' "$1"
   fi
 }
 
@@ -195,12 +226,24 @@ service_container() {
   ids=$(compose ps -q "$1")
   count=$(grep -c . <<<"$ids" || true)
   if [[ $count -ne 1 ]]; then
-    die "expected exactly one running container for service '$1' in this compose project, found $count"
+    die "expected exactly one running container for service '$1' in compose project $COMPOSE_PROJECT, found $count"
   fi
   if [[ $(docker inspect --format '{{.State.Running}}' "$ids") != true ]]; then
     die "container for service '$1' is not running"
   fi
   printf '%s\n' "$ids"
+}
+
+verify_container_origin() {
+  local cid=$1 service=$2 name workdir
+  name=$(docker inspect --format '{{.Name}}' "$cid")
+  if [[ $name != "/$COMPOSE_PROJECT-$service-1" ]]; then
+    die "service '$service' runs as container '$name', expected $COMPOSE_PROJECT-$service-1"
+  fi
+  workdir=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$cid")
+  if [[ $(realpath -m -- "$workdir") != "$(pwd -P)" ]]; then
+    die "container $name was started from '$workdir', not from $(pwd -P)"
+  fi
 }
 
 container_image_ref() {
@@ -212,12 +255,22 @@ container_image_ref() {
   printf '%s\n' "$ref"
 }
 
+verify_compose_images() {
+  local images ref
+  images=$(compose config --images | while IFS= read -r ref; do image_with_tag "$ref"; done)
+  for ref in "$API_REF" "$WEB_REF"; do
+    if ! grep -qxF -- "$(image_with_tag "$ref")" <<<"$images"; then
+      die "running image '$ref' is not an image of $DEPLOY_COMPOSE_FILE (compose config --images); rollback tags would not take effect"
+    fi
+  done
+}
+
 check_port_mapping() {
   local published expected
   published=$(compose port "$1" "$2")
-  expected=$(url_port "$3")
-  if [[ $published != *":$expected" ]]; then
-    die "service '$1' publishes container port $2 on '$published', expected host port $expected ($3)"
+  expected=${3#*://}
+  if [[ $published != "$expected" ]]; then
+    die "service '$1' publishes container port $2 on '$published', expected exactly $expected"
   fi
 }
 
@@ -313,28 +366,126 @@ idempotency_violations() {
   done
 }
 
-check_migrations_idempotent() {
-  local path found violations=""
-  for path in "$MIGRATIONS_DIR"/*.sql; do
-    found=$(idempotency_violations "$path")
-    if [[ -n $found ]]; then
-      violations+="$found"$'\n'
-    fi
-  done
-  if [[ -n $violations ]]; then
-    while IFS= read -r found; do
-      if [[ -n $found ]]; then
-        log "not re-runnable: $found"
-      fi
-    done <<<"$violations"
-    die "every $MIGRATIONS_DIR file is applied on every deploy and must be safely re-runnable; refusing to deploy"
+load_migration_map() {
+  local file kind object extra
+  local table_re="^$IDENT_RE\\.$IDENT_RE\$" column_re="^$IDENT_RE\\.$IDENT_RE\\.$IDENT_RE\$"
+  if [[ ! -f $MIGRATION_MAP ]]; then
+    die "$MIGRATION_MAP is missing"
   fi
+  while read -r file kind object extra || [[ -n $file ]]; do
+    if [[ -z $file ]]; then
+      continue
+    fi
+    if [[ -n $extra || ! $file =~ $MIGRATION_NAME_RE || ! -f $MIGRATIONS_DIR/$file ]]; then
+      die "$MIGRATION_MAP: invalid entry '$file $kind $object $extra'"
+    fi
+    case $kind in
+      table | index)
+        if [[ ! $object =~ $table_re ]]; then
+          die "$MIGRATION_MAP: invalid $kind '$object' for $file"
+        fi
+        ;;
+      column)
+        if [[ ! $object =~ $column_re ]]; then
+          die "$MIGRATION_MAP: invalid column '$object' for $file"
+        fi
+        ;;
+      *) die "$MIGRATION_MAP: unknown kind '$kind' for $file" ;;
+    esac
+    PRECHECKS[$file]+="$kind $object"$'\n'
+  done <"$MIGRATION_MAP"
+}
+
+precheck_sql() {
+  local kind object schema rest table column
+  printf 'BEGIN READ ONLY;\n'
+  while read -r kind object; do
+    if [[ -z $kind ]]; then
+      continue
+    fi
+    schema=${object%%.*}
+    rest=${object#*.}
+    case $kind in
+      table) printf "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = '%s' AND tablename = '%s');\n" "$schema" "$rest" ;;
+      index) printf "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE schemaname = '%s' AND indexname = '%s');\n" "$schema" "$rest" ;;
+      column)
+        table=${rest%%.*}
+        column=${rest#*.}
+        printf "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s' AND column_name = '%s');\n" "$schema" "$table" "$column"
+        ;;
+    esac
+  done <<<"$1"
+  printf 'COMMIT;\n'
+}
+
+count_present_objects() {
+  local checks=$1 result expected answers present
+  expected=$(grep -c . <<<"$checks")
+  result=$(precheck_sql "$checks" | db_psql -At)
+  answers=$(grep -cE '^[tf]$' <<<"$result" || true)
+  if [[ $answers -ne $expected || $(grep -c . <<<"$result") -ne $expected ]]; then
+    die "precheck returned unexpected output for $expected object(s)"
+  fi
+  present=$(grep -cx t <<<"$result" || true)
+  printf '%s\n' "$present"
+}
+
+migration_files() {
+  local untracked
+  untracked=$(git ls-files --others -- "$MIGRATIONS_DIR/*.sql")
+  if [[ -n $untracked ]]; then
+    die "untracked SQL files in $MIGRATIONS_DIR: $(tr '\n' ' ' <<<"$untracked")"
+  fi
+  git ls-files -- "$MIGRATIONS_DIR/*.sql"
+}
+
+plan_migrations() {
+  local files path name checks violations present total action line skipped=0
+  load_migration_map
+  files=$(migration_files)
+  while IFS= read -r path; do
+    name=${path##*/}
+    if [[ -z $name ]]; then
+      continue
+    fi
+    if [[ ! $name =~ $MIGRATION_NAME_RE ]]; then
+      die "unexpected file name in $MIGRATIONS_DIR: $name"
+    fi
+    violations=$(idempotency_violations "$path")
+    checks=${PRECHECKS[$name]:-}
+    if [[ -z $checks ]]; then
+      if [[ -n $violations ]]; then
+        while IFS= read -r line; do log "not re-runnable: $line"; done <<<"$violations"
+        die "$name has no precheck in $MIGRATION_MAP and is not safely re-runnable; refusing before any change"
+      fi
+      action="apply (no precheck, re-runnable)"
+    else
+      total=$(grep -c . <<<"$checks")
+      present=$(count_present_objects "$checks")
+      if ((present == total)); then
+        action="skip (precheck: $present/$total objects present)"
+      elif ((present == 0)); then
+        action="apply (precheck: 0/$total objects present)"
+      elif [[ -z $violations ]]; then
+        action="apply (precheck: $present/$total objects present, re-runnable)"
+      else
+        die "$name is partially applied ($present/$total objects present) and not safely re-runnable; DBA must resolve before deploying"
+      fi
+    fi
+    log "migrate plan: $name: $action"
+    if [[ $action == skip* ]]; then
+      skipped=$((skipped + 1))
+    else
+      MIGRATIONS_TO_APPLY+=("$name")
+    fi
+  done <<<"$files"
+  output migrations_skipped "$skipped"
 }
 
 preflight() {
-  local api_cid web_cid
+  local api_cid web_cid db_cid
   log "preflight: target $TARGET_SHA, previous $PREV_SHA"
-  require_commands docker git curl flock gzip df awk sed grep
+  require_commands docker git curl flock gzip df awk sed grep realpath
   docker compose version >/dev/null
   mkdir -p -- "$BACKUP_DIR"
   check_free_space "$PWD"
@@ -344,14 +495,17 @@ preflight() {
   if ! git diff --quiet HEAD -- || ! git diff --cached --quiet; then
     die "tracked files have local modifications; refusing to deploy"
   fi
-  service_container "$DB_SERVICE" >/dev/null
+  db_cid=$(service_container "$DB_SERVICE")
   api_cid=$(service_container "$API_SERVICE")
   web_cid=$(service_container "$WEB_SERVICE")
+  verify_container_origin "$db_cid" "$DB_SERVICE"
+  verify_container_origin "$api_cid" "$API_SERVICE"
+  verify_container_origin "$web_cid" "$WEB_SERVICE"
   API_REF=$(container_image_ref "$api_cid")
   WEB_REF=$(container_image_ref "$web_cid")
+  verify_compose_images
   API_OLD_IMAGE=$(docker inspect --format '{{.Image}}' "$api_cid")
   WEB_OLD_IMAGE=$(docker inspect --format '{{.Image}}' "$web_cid")
-  PROJECT=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$api_cid")
   check_port_mapping "$API_SERVICE" "$API_CONTAINER_PORT" "$API_LOCAL_URL"
   check_port_mapping "$WEB_SERVICE" "$WEB_CONTAINER_PORT" "$WEB_LOCAL_URL"
   if ! read_health || [[ $HEALTH_STATUS != ok || -z $HEALTH_SHA ]]; then
@@ -365,8 +519,8 @@ preflight() {
   if [[ -z $OLD_BUNDLE ]]; then
     die "could not find an index-*.js bundle at $WEB_LOCAL_URL"
   fi
-  check_migrations_idempotent
-  log "preflight: project=$PROJECT api=$API_REF web=$WEB_REF health=$OLD_HEALTH_SHA bundle=$OLD_BUNDLE"
+  plan_migrations
+  log "preflight: project=$COMPOSE_PROJECT api=$API_REF web=$WEB_REF health=$OLD_HEALTH_SHA bundle=$OLD_BUNDLE"
   output old_sha "$PREV_SHA"
   output old_health_sha "$OLD_HEALTH_SHA"
   output old_bundle "$OLD_BUNDLE"
@@ -409,7 +563,7 @@ take_backup() {
 }
 
 tag_rollback_images() {
-  log "images: tagging rollback-$PREV_SHA"
+  log "images: tagging $(image_repo "$API_REF"):rollback-$PREV_SHA and $(image_repo "$WEB_REF"):rollback-$PREV_SHA"
   docker tag "$API_OLD_IMAGE" "$(image_repo "$API_REF"):rollback-$PREV_SHA"
   docker tag "$WEB_OLD_IMAGE" "$(image_repo "$WEB_REF"):rollback-$PREV_SHA"
 }
@@ -434,14 +588,21 @@ set_env_git_sha() {
 }
 
 apply_migrations() {
-  local path count=0
-  for path in "$MIGRATIONS_DIR"/*.sql; do
-    log "migrate: $path"
-    { printf '%s\n' "$MIGRATION_SESSION_SETTINGS"; cat -- "$path"; } | db_psql --single-transaction
-    count=$((count + 1))
+  local name checks total present
+  for name in "${MIGRATIONS_TO_APPLY[@]}"; do
+    log "migrate: applying $MIGRATIONS_DIR/$name"
+    { printf '%s\n' "$MIGRATION_SESSION_SETTINGS"; cat -- "$MIGRATIONS_DIR/$name"; } | db_psql --single-transaction
+    checks=${PRECHECKS[$name]:-}
+    if [[ -n $checks ]]; then
+      total=$(grep -c . <<<"$checks")
+      present=$(count_present_objects "$checks")
+      if ((present != total)); then
+        die "$name applied but its precheck still finds $present/$total objects; fix $MIGRATION_MAP"
+      fi
+    fi
   done
-  log "migrate: $count file(s) applied"
-  output migrations_run "$count"
+  log "migrate: ${#MIGRATIONS_TO_APPLY[@]} file(s) applied"
+  output migrations_applied "${#MIGRATIONS_TO_APPLY[@]}"
 }
 
 build_images() {
@@ -509,7 +670,7 @@ prune_images() {
       docker image rm "$repo:$tag" >/dev/null || log "WARNING: could not remove $repo:$tag"
     done <<<"$tags"
   done
-  docker image prune --force --filter "label=com.docker.compose.project=$PROJECT" >/dev/null
+  docker image prune --force --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" >/dev/null
 }
 
 rollback() {
@@ -546,20 +707,24 @@ on_exit() {
   trap - ERR
   set +e
   if ((status != 0)); then
-    status=1
     if ((ROLLBACK_ARMED)); then
       if rollback; then
-        log "ROLLBACK: complete, checkout $PREV_SHA, api gitSha ${OLD_HEALTH_SHA:-unknown}. Migrations are not reverted; see docs/deploy-prod.md for DB restore${BACKUP_PATH:+ from $BACKUP_PATH}"
+        status=$EXIT_ROLLED_BACK
+        log "ROLLBACK: complete, checkout $PREV_SHA, api gitSha ${OLD_HEALTH_SHA:-unknown}. Applied db/init files are not reverted; see docs/deploy-prod.md for DB restore${BACKUP_PATH:+ from $BACKUP_PATH}"
         output rollback ok
       else
+        status=$EXIT_ROLLBACK_FAILED
         log "ROLLBACK FAILED: manual intervention required (docs/deploy-prod.md)"
         output rollback failed
       fi
+    elif ((status != EXIT_LOCKED)); then
+      status=$EXIT_REFUSED
     fi
     output result failure
   else
     output result success
   fi
+  output exit_code "$status"
   output log_file "$LOG_FILE"
   rm -rf -- "$WORK_DIR"
   finish_logging

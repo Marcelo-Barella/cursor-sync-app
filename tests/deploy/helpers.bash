@@ -7,12 +7,6 @@ commit_all() {
   git -C "$TEST_ROOT/work" rev-parse HEAD
 }
 
-copy_idempotent_init_files() {
-  cp "$REPO_ROOT"/db/init/00[1-4]_*.sql "$TEST_ROOT/work/db/init/"
-  sed -i 's/^CREATE TABLE /CREATE TABLE IF NOT EXISTS /; s/^CREATE INDEX /CREATE INDEX IF NOT EXISTS /' \
-    "$TEST_ROOT/work/db/init/001_schema.sql" "$TEST_ROOT/work/db/init/002_login_codes.sql"
-}
-
 setup_fixture() {
   export TEST_ROOT=$BATS_TEST_TMPDIR
   export STUB_STATE=$TEST_ROOT/state
@@ -24,7 +18,7 @@ setup_fixture() {
   export MIN_FREE_MB=1
   export HEALTH_TIMEOUT_SECONDS=2
   export BACKUP_KEEP=2
-  unset PREV_SHA
+  unset PREV_SHA DEPLOY_SHA DEPLOY_LOG
   mkdir -p "$HOME"
 
   git config --global user.name "Deploy Test"
@@ -35,13 +29,13 @@ setup_fixture() {
   git init -q --bare "$TEST_ROOT/origin.git"
   git clone -q "$TEST_ROOT/origin.git" "$TEST_ROOT/work" 2>/dev/null
   mkdir -p "$TEST_ROOT/work/db/init" "$TEST_ROOT/work/apps/web"
-  copy_idempotent_init_files
+  cp "$REPO_ROOT"/db/init/00[1-4]_*.sql "$TEST_ROOT/work/db/init/"
   echo v1 >"$TEST_ROOT/work/apps/web/marker"
   export C1
   C1=$(commit_all "release one, predates scripts/")
   mkdir -p "$TEST_ROOT/work/scripts"
   cp "$REPO_ROOT/db/init/005_revoked_session_tokens.sql" "$TEST_ROOT/work/db/init/"
-  cp "$REPO_ROOT/scripts/deploy-prod.sh" "$TEST_ROOT/work/scripts/"
+  cp "$REPO_ROOT/scripts/deploy-prod.sh" "$REPO_ROOT/scripts/deploy-migrations.map" "$TEST_ROOT/work/scripts/"
   echo v2 >"$TEST_ROOT/work/apps/web/marker"
   export C2
   C2=$(commit_all "release two")
@@ -52,14 +46,26 @@ setup_fixture() {
   printf 'JWT_SECRET=%s\nGIT_SHA=%s\nVITE_API_URL=https://api.cursor-sync.com\n' "$SECRET_VALUE" "${C1:0:7}" >"$PROD/.env"
   chmod 600 "$PROD/.env"
   printf 'services: {}\n' >"$PROD/docker-compose.prod.yml"
+  mkdir -p "$PROD/certs"
+  export STUB_WORKING_DIR
+  STUB_WORKING_DIR=$(cd "$PROD" && pwd -P)
 
   mkdir -p "$STUB_STATE/containers"
   : >"$STUB_STATE/calls.log"
   : >"$STUB_STATE/psql-input.log"
+  : >"$STUB_STATE/objects.txt"
   printf 'sha256:api-%s\n' "${C1:0:7}" >"$STUB_STATE/containers/api"
   printf 'sha256:web-oldbundle\n' >"$STUB_STATE/containers/web"
   printf 'sha256:postgres\n' >"$STUB_STATE/containers/postgres"
   printf 'cursor-sync-prod-api\tsha256:api-%s\ncursor-sync-prod-web\tsha256:web-oldbundle\n' "${C1:0:7}" >"$STUB_STATE/tags.tsv"
+  mark_applied 001_schema.sql 002_login_codes.sql 003_email_verification.sql
+}
+
+mark_applied() {
+  local file
+  for file in "$@"; do
+    awk -v f="$file" '$1 == f { print $2, $3 }' "$REPO_ROOT/scripts/deploy-migrations.map" >>"$STUB_STATE/objects.txt"
+  done
 }
 
 commit_on_main() {
@@ -74,7 +80,7 @@ wrapper_deploy() {
   prev=$(git -C "$PROD" rev-parse HEAD)
   git -C "$PROD" fetch -q origin main
   git -C "$PROD" checkout -q --detach "$1"
-  run env -C "$PROD" PREV_SHA="$prev" bash scripts/deploy-prod.sh "$1"
+  run env -C "$PROD" PREV_SHA="$prev" DEPLOY_SHA="$1" DEPLOY_LOG="$HOME/wrapper-logs/deploy.log" bash scripts/deploy-prod.sh "$1"
 }
 
 run_in_prod() {
@@ -94,7 +100,7 @@ assert_no_secret_printed() {
     printf 'secret value leaked to output\n' >&2
     return 1
   fi
-  for log in "$HOME"/deploy-logs/*.log; do
+  for log in "$HOME"/wrapper-logs/*.log "$HOME"/deploy-logs/*.log; do
     if grep -qF -- "$SECRET_VALUE" "$log"; then
       printf 'secret value leaked to %s\n' "$log" >&2
       return 1
@@ -102,21 +108,24 @@ assert_no_secret_printed() {
   done
 }
 
-assert_migration_order() {
-  local marker line last=0
-  for marker in \
-    "CREATE EXTENSION IF NOT EXISTS citext" \
-    "CREATE TABLE IF NOT EXISTS login_codes" \
-    "ALTER TABLE users" \
-    "CREATE TABLE IF NOT EXISTS user_key_material" \
-    "CREATE TABLE IF NOT EXISTS revoked_session_tokens"; do
-    line=$(grep -nF -m1 -- "$marker" "$STUB_STATE/psql-input.log" | cut -d: -f1)
-    if [[ -z $line || $line -le $last ]]; then
-      printf 'migration "%s" missing or out of order\n' "$marker" >&2
-      return 1
+applied_files() {
+  local file marker
+  for file in "$REPO_ROOT"/db/init/*.sql; do
+    marker=$(grep -m1 -E '^(CREATE TABLE|ALTER TABLE)' "$file")
+    if grep -qxF -- "$marker" "$STUB_STATE/psql-input.log"; then
+      printf '%s\n' "${file##*/}"
     fi
-    last=$line
   done
+}
+
+assert_applied() {
+  local expected actual
+  expected=$(printf '%s\n' "$@")
+  actual=$(applied_files)
+  if [[ $actual != "$expected" ]]; then
+    printf 'applied files:\n%s\nexpected:\n%s\n' "$actual" "$expected" >&2
+    return 1
+  fi
 }
 
 assert_no_docker_calls() {
@@ -124,6 +133,33 @@ assert_no_docker_calls() {
     printf 'unexpected calls:\n%s\n' "$(cat "$STUB_STATE/calls.log")" >&2
     return 1
   fi
+}
+
+created_objects() {
+  local flat stmt table rest
+  local -a stmts=()
+  local ident='([a-z_][a-z0-9_]*)'
+  local create_table="^create table (if not exists )?(public\\.)?$ident"
+  local create_index="^create (unique )?index (concurrently )?(if not exists )?$ident"
+  local alter_table="^alter table (if exists )?(only )?(public\\.)?$ident (.*)$"
+  local add_column="add column (if not exists )?$ident(.*)$"
+  flat=$(sed 's/--.*$//' "$1" | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]')
+  IFS=';' read -r -a stmts <<<"$flat"
+  for stmt in "${stmts[@]}"; do
+    stmt=${stmt# }
+    if [[ $stmt =~ $create_table ]]; then
+      echo "table public.${BASH_REMATCH[3]}"
+    elif [[ $stmt =~ $create_index ]]; then
+      echo "index public.${BASH_REMATCH[4]}"
+    elif [[ $stmt =~ $alter_table ]]; then
+      table=${BASH_REMATCH[4]}
+      rest=${BASH_REMATCH[5]}
+      while [[ $rest =~ $add_column ]]; do
+        echo "column public.$table.${BASH_REMATCH[2]}"
+        rest=${BASH_REMATCH[3]}
+      done
+    fi
+  done
 }
 
 prod_head() {
@@ -161,4 +197,11 @@ assert_unchanged_release() {
   [[ $(tag_image cursor-sync-prod-api) == "sha256:api-${C1:0:7}" ]]
   [[ $(tag_image cursor-sync-prod-web) == "sha256:web-oldbundle" ]]
   [[ ! -e $PROD/scripts/deploy-prod.sh ]]
+}
+
+assert_refused_before_change() {
+  [[ $output == *"REFUSED"* ]]
+  [[ $output != *"rollback="* ]]
+  [[ $(env_git_sha) == "${C1:0:7}" ]]
+  assert_no_docker_calls
 }

@@ -33,31 +33,79 @@ web_html() {
   printf '<link rel="stylesheet" href="/assets/index-%s.css"></head></html>\n' "$1"
 }
 
+answer_precheck() {
+  local line object
+  while IFS= read -r line; do
+    case $line in
+      *pg_tables*) object="table ${line#*schemaname = \'}"; object=${object%%\'*}.${line#*tablename = \'} ;;
+      *pg_indexes*) object="index ${line#*schemaname = \'}"; object=${object%%\'*}.${line#*indexname = \'} ;;
+      *information_schema.columns*)
+        object="column ${line#*table_schema = \'}"
+        object=${object%%\'*}.${line#*table_name = \'}
+        object=${object%%\'*}.${line#*column_name = \'}
+        ;;
+      *) continue ;;
+    esac
+    object=${object%%\'*}
+    if grep -qxF -- "$object" "$state/objects.txt"; then echo t; else echo f; fi
+  done
+}
+
+record_created_objects() {
+  local input=$1 kind object name
+  while read -r _ kind object; do
+    name=${object##*.}
+    case $kind in
+      table | index) [[ $input =~ (TABLE|INDEX)\ (IF\ NOT\ EXISTS\ )?${name}[[:space:]\(] ]] || continue ;;
+      column) [[ $input =~ ADD\ COLUMN\ (IF\ NOT\ EXISTS\ )?${name}[[:space:]] ]] || continue ;;
+    esac
+    grep -qxF -- "$kind $object" "$state/objects.txt" || printf '%s %s\n' "$kind" "$object" >>"$state/objects.txt"
+  done <scripts/deploy-migrations.map
+}
+
 handle_psql() {
   local input
   input=$(cat)
+  if [[ $input == "BEGIN READ ONLY;"* ]]; then
+    printf '%s\n' "$input" >>"$state/precheck-input.log"
+    answer_precheck <<<"$input"
+    return 0
+  fi
   printf '%s\n' "$input" >>"$state/psql-input.log"
   if [[ -n ${STUB_MIGRATION_FAIL:-} && $input == *"$STUB_MIGRATION_FAIL"* ]]; then
     echo "ERROR:  stub migration failure" >&2
     exit 3
   fi
+  if [[ -z ${STUB_MIGRATION_NOOP:-} ]]; then
+    record_created_objects "$input"
+  fi
 }
 
 compose() {
   local sub svc
-  while [[ $1 == -f ]]; do shift 2; done
+  while [[ $1 == -f || $1 == -p ]]; do
+    if [[ $1 == -p && $2 != "$project" ]]; then
+      echo "stub: unexpected compose project $2" >&2
+      exit 1
+    fi
+    shift 2
+  done
   sub=$1
   shift
   case $sub in
     version) echo "Docker Compose version v2.stub" ;;
+    config)
+      [[ $1 == --images ]] || { echo "stub: config $*" >&2; exit 1; }
+      printf '%s\n' "${STUB_COMPOSE_API_IMAGE:-$project-api}" "$project-web" postgres:16-alpine
+      ;;
     ps)
       [[ $1 == -q ]] && shift
       if [[ -f $state/containers/$1 ]]; then echo "$project-$1-1"; fi
       ;;
     port)
       case $1 in
-        api) echo "127.0.0.1:${STUB_API_HOST_PORT:-8110}" ;;
-        web) echo "127.0.0.1:${STUB_WEB_HOST_PORT:-3110}" ;;
+        api) echo "${STUB_API_PUBLISHED:-127.0.0.1:8110}" ;;
+        web) echo "${STUB_WEB_PUBLISHED:-127.0.0.1:3110}" ;;
       esac
       ;;
     exec)
@@ -125,9 +173,10 @@ case $1 in
     svc=${svc%-1}
     case $format in
       '{{.State.Running}}') echo true ;;
+      '{{.Name}}') echo "/${STUB_CONTAINER_PREFIX:-$project}-$svc-1" ;;
       '{{.Config.Image}}') echo "$project-$svc" ;;
       '{{.Image}}') cat "$state/containers/$svc" ;;
-      *com.docker.compose.project*) echo "$project" ;;
+      *com.docker.compose.project.working_dir*) echo "${STUB_WORKING_DIR:?}" ;;
       *) echo "stub: inspect format $format" >&2; exit 1 ;;
     esac
     ;;
