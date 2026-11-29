@@ -4,12 +4,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      sha:
-        description: Full 40-hex commit SHA on main to deploy. Empty deploys the commit the workflow runs on.
-        type: string
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -38,12 +32,11 @@ jobs:
           persist-credentials: false
       - id: target
         env:
-          INPUT_SHA: ${{ inputs.sha }}
-          DEFAULT_SHA: ${{ github.sha }}
+          GITHUB_SHA_TO_DEPLOY: ${{ github.sha }}
         run: |
-          sha=${INPUT_SHA:-$DEFAULT_SHA}
+          sha=$GITHUB_SHA_TO_DEPLOY
           if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::the sha to deploy must be a full lowercase 40-hex commit SHA"
+            echo "::error::github.sha is not a full lowercase 40-hex commit SHA"
             exit 1
           fi
           if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
@@ -145,35 +138,24 @@ jobs:
           fi
           ssh_dir=$RUNNER_TEMP/contabo-ssh
           status=0
-          ssh -p "$CONTABO_PORT" \
-            -i "$ssh_dir/id_deploy" \
-            -o IdentitiesOnly=yes \
-            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
-            -o GlobalKnownHostsFile=/dev/null \
-            -o StrictHostKeyChecking=yes \
-            -o UpdateHostKeys=no \
-            -o BatchMode=yes \
-            -o PasswordAuthentication=no \
-            -o KbdInteractiveAuthentication=no \
-            -o ForwardAgent=no \
-            -o ClearAllForwardings=yes \
-            -o RequestTTY=no \
-            -o ConnectTimeout=20 \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=6 \
-            -o LogLevel=ERROR \
-            "$CONTABO_USER@$CONTABO_HOST" "deploy $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
-          if ((status == 0)); then
-            exit 0
-          fi
-          if grep -q 'DEPLOY_OUTPUT rollback=failed' "$RUNNER_TEMP/deploy.log"; then
-            echo "::error::deploy failed AND rollback failed: manual intervention required (docs/deploy-prod.md)"
-          elif grep -q 'DEPLOY_OUTPUT rollback=ok' "$RUNNER_TEMP/deploy.log"; then
-            echo "::error::deploy failed on the server and was rolled back to the previous release"
-          elif ((status == 255)); then
-            echo "::error::ssh connection or authentication failed (status 255)"
-          else
-            echo "::error::the server refused or failed the deploy before any change (status $status)"
+          ssh -i "$ssh_dir/id_deploy" -p "$CONTABO_PORT" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "$CONTABO_USER@$CONTABO_HOST" "deploy $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
+          case $status in
+            0) message="deploy succeeded" ;;
+            1) message="deploy-prod.sh: failed in preflight, the migration plan or a deploy step, and was rolled back to the previous release" ;;
+            3) message="deploy-prod.sh: deploy failed AND the automatic rollback failed; manual intervention required (docs/deploy-prod.md)" ;;
+            10) message="deploy-prod.sh: refused its inputs (settings, DEPLOY_SHA, PREV_SHA or HEAD check) before any change; the wrapper's checkout of the target remains" ;;
+            11) message="deploy-prod.sh: another deploy-prod.sh run holds the deploy lock; nothing was modified" ;;
+            64) message="wrapper: bad command (expected 'deploy <40-hex sha>'); nothing was modified" ;;
+            65) message="wrapper: SHA is unknown or not on origin/main; nothing was modified" ;;
+            66) message="wrapper: scripts/deploy-prod.sh is missing at that SHA; nothing was modified" ;;
+            75) message="wrapper: another deploy holds the wrapper lock; nothing was modified" ;;
+            255) message="ssh: connection, authentication or host key verification failed; nothing was run" ;;
+            *) message="unexpected exit code $status from the server; inspect the log above" ;;
+          esac
+          echo "exit_code=$status" >>"$GITHUB_OUTPUT"
+          echo "message=$message" >>"$GITHUB_OUTPUT"
+          if ((status != 0)); then
+            echo "::error::exit $status: $message"
           fi
           exit "$status"
 
@@ -182,7 +164,7 @@ jobs:
         if: always() && steps.deploy.outcome != 'skipped'
         run: |
           touch "$RUNNER_TEMP/deploy.log"
-          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_run|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_applied|migrations_skipped|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
 
       - name: Public smoke test
         id: smoke
@@ -202,12 +184,15 @@ jobs:
           OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
           NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
           WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
-          MIGRATIONS: ${{ steps.result.outputs.migrations_run }}
+          MIGRATIONS_APPLIED: ${{ steps.result.outputs.migrations_applied }}
+          MIGRATIONS_SKIPPED: ${{ steps.result.outputs.migrations_skipped }}
           BACKUP_PATH: ${{ steps.result.outputs.backup_path }}
           ROLLBACK: ${{ steps.result.outputs.rollback }}
           RESULT: ${{ steps.result.outputs.result }}
           SERVER_LOG: ${{ steps.result.outputs.log_file }}
           DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          DEPLOY_EXIT_CODE: ${{ steps.deploy.outputs.exit_code }}
+          DEPLOY_MESSAGE: ${{ steps.deploy.outputs.message }}
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
         run: |
           {
@@ -215,13 +200,16 @@ jobs:
             echo
             echo "| Item | Value |"
             echo "| --- | --- |"
+            echo "| Deploy exit code | ${DEPLOY_EXIT_CODE:-n/a} |"
+            echo "| Deploy result | ${DEPLOY_MESSAGE:-deploy step did not run (step: ${DEPLOY_OUTCOME:-n/a})} |"
             echo "| Requested SHA | \`${TARGET_SHA}\` |"
             echo "| Previous checkout SHA | \`${OLD_SHA:-n/a}\` |"
             echo "| Deployed SHA | \`${NEW_SHA:-not deployed}\` |"
             echo "| Public gitSha before | \`${PUBLIC_SHA_BEFORE:-n/a}\` |"
             echo "| Web bundle before | \`${OLD_BUNDLE:-${PUBLIC_BUNDLE_BEFORE:-n/a}}\` |"
             echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
-            echo "| db/init files run | ${MIGRATIONS:-n/a} |"
+            echo "| db/init files applied | ${MIGRATIONS_APPLIED:-n/a} |"
+            echo "| db/init files skipped by precheck | ${MIGRATIONS_SKIPPED:-n/a} |"
             echo "| Backup path (server) | \`${BACKUP_PATH:-n/a}\` |"
             echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
             echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
