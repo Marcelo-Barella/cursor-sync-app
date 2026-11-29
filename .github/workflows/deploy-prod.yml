@@ -3,20 +3,20 @@ name: Deploy production
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
-      - ".cursor/**"
   workflow_dispatch:
     inputs:
-      ref:
-        description: Commit SHA (or ref) on main to deploy. Empty deploys the commit the workflow runs on.
+      sha:
+        description: Full 40-hex commit SHA on main to deploy. Empty deploys the commit the workflow runs on.
         type: string
         required: false
         default: ""
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
   PUBLIC_API_URL: https://api.cursor-sync.com
@@ -38,17 +38,16 @@ jobs:
           persist-credentials: false
       - id: target
         env:
-          REQUESTED_REF: ${{ inputs.ref }}
+          INPUT_SHA: ${{ inputs.sha }}
           DEFAULT_SHA: ${{ github.sha }}
         run: |
-          requested=${REQUESTED_REF:-$DEFAULT_SHA}
-          if [[ ! $requested =~ ^[A-Za-z0-9._/-]{1,200}$ ]]; then
-            echo "::error::ref contains unsupported characters"
+          sha=${INPUT_SHA:-$DEFAULT_SHA}
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the sha to deploy must be a full lowercase 40-hex commit SHA"
             exit 1
           fi
-          sha=$(git rev-parse --verify --quiet --end-of-options "${requested}^{commit}" || git rev-parse --verify --quiet --end-of-options "origin/${requested}^{commit}" || true)
-          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::cannot resolve '$requested' to a commit"
+          if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            echo "::error::$sha is not a commit in this repository"
             exit 1
           fi
           if ! git merge-base --is-ancestor "$sha" origin/main; then
@@ -65,13 +64,6 @@ jobs:
     uses: ./.github/workflows/api-tests.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
-
-  deploy-scripts:
-    name: Deploy scripts
-    needs: resolve
-    uses: ./.github/workflows/deploy-scripts.yml
-    with:
-      ref: ${{ github.sha }}
 
   web-build:
     name: Web build
@@ -94,12 +86,12 @@ jobs:
         run: npm run build -w @cursor-sync/web
 
   deploy:
-    name: Deploy to production
-    needs: [resolve, api-tests, deploy-scripts, web-build]
+    name: Deploy to production (Contabo)
+    needs: [resolve, api-tests, web-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
-      name: production
+      name: production-contabo
       url: https://cursor-sync.com
     concurrency:
       group: deploy-prod
@@ -116,73 +108,73 @@ jobs:
         id: before
         run: scripts/deploy-public-check.sh snapshot | tee -a "$GITHUB_OUTPUT"
 
-      - name: Configure SSH
+      - name: Write SSH key and known_hosts
         env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          CONTABO_SSH_KEY: ${{ secrets.CONTABO_SSH_KEY }}
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
+          CONTABO_KNOWN_HOSTS: ${{ secrets.CONTABO_KNOWN_HOSTS }}
         run: |
           umask 077
-          for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_PORT DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
+          for name in CONTABO_SSH_KEY CONTABO_HOST CONTABO_PORT CONTABO_USER CONTABO_KNOWN_HOSTS; do
             if [[ -z ${!name} ]]; then
-              echo "::error::secret $name is not set in the production environment"
+              echo "::error::secret $name is not set in the production-contabo environment"
               exit 1
             fi
           done
-          if [[ ! $DEPLOY_HOST =~ ^[A-Za-z0-9.:-]+$ || ! $DEPLOY_PORT =~ ^[0-9]{1,5}$ || ! $DEPLOY_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-            echo "::error::DEPLOY_HOST, DEPLOY_PORT or DEPLOY_USER has an invalid format"
+          if [[ ! $CONTABO_HOST =~ ^[A-Za-z0-9.:-]+$ || ! $CONTABO_PORT =~ ^[0-9]{1,5}$ || ! $CONTABO_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::CONTABO_HOST, CONTABO_PORT or CONTABO_USER has an invalid format"
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/deploy-ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' >"$RUNNER_TEMP/deploy-ssh/id_deploy"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' >"$RUNNER_TEMP/deploy-ssh/known_hosts"
-          ssh-keygen -y -f "$RUNNER_TEMP/deploy-ssh/id_deploy" >/dev/null
-          cat >"$RUNNER_TEMP/deploy-ssh/config" <<EOF
-          Host cursor-sync-prod
-            HostName $DEPLOY_HOST
-            Port $DEPLOY_PORT
-            User $DEPLOY_USER
-            HostKeyAlias cursor-sync-prod
-            IdentityFile $RUNNER_TEMP/deploy-ssh/id_deploy
-            IdentitiesOnly yes
-            UserKnownHostsFile $RUNNER_TEMP/deploy-ssh/known_hosts
-            GlobalKnownHostsFile /dev/null
-            StrictHostKeyChecking yes
-            UpdateHostKeys no
-            CheckHostIP no
-            BatchMode yes
-            PasswordAuthentication no
-            KbdInteractiveAuthentication no
-            PubkeyAuthentication yes
-            ForwardAgent no
-            ForwardX11 no
-            ClearAllForwardings yes
-            RequestTTY no
-            ConnectTimeout 20
-            ServerAliveInterval 30
-            ServerAliveCountMax 6
-            LogLevel ERROR
-          EOF
+          mkdir -p "$RUNNER_TEMP/contabo-ssh"
+          printf '%s\n' "$CONTABO_SSH_KEY" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/id_deploy"
+          printf '%s\n' "$CONTABO_KNOWN_HOSTS" | tr -d '\r' >"$RUNNER_TEMP/contabo-ssh/known_hosts"
+          ssh-keygen -y -f "$RUNNER_TEMP/contabo-ssh/id_deploy" >/dev/null
 
-      - name: Deploy over SSH (forced command)
+      - name: Deploy over SSH
         id: deploy
+        env:
+          CONTABO_HOST: ${{ secrets.CONTABO_HOST }}
+          CONTABO_PORT: ${{ secrets.CONTABO_PORT }}
+          CONTABO_USER: ${{ secrets.CONTABO_USER }}
         run: |
           if [[ ! $TARGET_SHA =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::refusing to send a non-SHA request"
             exit 1
           fi
+          ssh_dir=$RUNNER_TEMP/contabo-ssh
           status=0
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" cursor-sync-prod "$TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
-          case $status in
-            0) ;;
-            1) echo "::error::deploy failed on the server and was rolled back" ;;
-            2) echo "::error::server wrapper rejected the request" ;;
-            3) echo "::error::deploy failed AND rollback failed: manual intervention required (docs/deploy-prod.md)" ;;
-            75) echo "::error::another deploy is running on the server" ;;
-            *) echo "::error::ssh/deploy exited with status $status" ;;
-          esac
+          ssh -p "$CONTABO_PORT" \
+            -i "$ssh_dir/id_deploy" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=yes \
+            -o UpdateHostKeys=no \
+            -o BatchMode=yes \
+            -o PasswordAuthentication=no \
+            -o KbdInteractiveAuthentication=no \
+            -o ForwardAgent=no \
+            -o ClearAllForwardings=yes \
+            -o RequestTTY=no \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=6 \
+            -o LogLevel=ERROR \
+            "$CONTABO_USER@$CONTABO_HOST" "deploy $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
+          if ((status == 0)); then
+            exit 0
+          fi
+          if grep -q 'DEPLOY_OUTPUT rollback=failed' "$RUNNER_TEMP/deploy.log"; then
+            echo "::error::deploy failed AND rollback failed: manual intervention required (docs/deploy-prod.md)"
+          elif grep -q 'DEPLOY_OUTPUT rollback=ok' "$RUNNER_TEMP/deploy.log"; then
+            echo "::error::deploy failed on the server and was rolled back to the previous release"
+          elif ((status == 255)); then
+            echo "::error::ssh connection or authentication failed (status 255)"
+          else
+            echo "::error::the server refused or failed the deploy before any change (status $status)"
+          fi
           exit "$status"
 
       - name: Collect deploy outputs
@@ -190,7 +182,7 @@ jobs:
         if: always() && steps.deploy.outcome != 'skipped'
         run: |
           touch "$RUNNER_TEMP/deploy.log"
-          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_applied|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_run|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
 
       - name: Public smoke test
         id: smoke
@@ -210,7 +202,7 @@ jobs:
           OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
           NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
           WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
-          MIGRATIONS: ${{ steps.result.outputs.migrations_applied }}
+          MIGRATIONS: ${{ steps.result.outputs.migrations_run }}
           BACKUP_PATH: ${{ steps.result.outputs.backup_path }}
           ROLLBACK: ${{ steps.result.outputs.rollback }}
           RESULT: ${{ steps.result.outputs.result }}
@@ -229,7 +221,7 @@ jobs:
             echo "| Public gitSha before | \`${PUBLIC_SHA_BEFORE:-n/a}\` |"
             echo "| Web bundle before | \`${OLD_BUNDLE:-${PUBLIC_BUNDLE_BEFORE:-n/a}}\` |"
             echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
-            echo "| Migrations applied | ${MIGRATIONS:-n/a} |"
+            echo "| db/init files run | ${MIGRATIONS:-n/a} |"
             echo "| Backup path (server) | \`${BACKUP_PATH:-n/a}\` |"
             echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
             echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
@@ -237,10 +229,10 @@ jobs:
             echo "| Server log | \`${SERVER_LOG:-n/a}\` |"
             if [[ $SMOKE_OUTCOME == failure ]]; then
               echo
-              echo "Public smoke failed after a successful server-side deploy. Roll back by running this workflow with ref \`${OLD_SHA}\` (see docs/deploy-prod.md)."
+              echo "Public smoke failed after a successful server-side deploy. See docs/deploy-prod.md (rollback) to return to \`${OLD_SHA}\`."
             fi
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Remove SSH material
         if: always()
-        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+        run: rm -rf "$RUNNER_TEMP/contabo-ssh"
