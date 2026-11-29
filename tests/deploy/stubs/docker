@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${STUB_STATE:?}
+printf '%s\n' "docker $*" >>"$state/calls.log"
+
+tag_get() {
+  awk -F'\t' -v ref="$1" '$1 == ref { id = $2 } END { if (id == "") exit 1; print id }' "$state/tags.tsv"
+}
+
+tag_set() {
+  awk -F'\t' -v ref="$1" '$1 != ref' "$state/tags.tsv" >"$state/tags.tmp"
+  printf '%s\t%s\n' "$1" "$2" >>"$state/tags.tmp"
+  mv "$state/tags.tmp" "$state/tags.tsv"
+}
+
+resolve_image() {
+  if [[ $1 == sha256:* ]]; then
+    printf '%s\n' "$1"
+  else
+    tag_get "$1"
+  fi
+}
+
+env_git_sha() {
+  sed -n 's/^GIT_SHA=//p' .env | tail -n1
+}
+
+web_html() {
+  local key=$1
+  printf '<!doctype html><html><head>\n'
+  if [[ $key != "${STUB_NO_CSP_KEY:-oldbundle}" ]]; then
+    printf '<meta http-equiv="Content-Security-Policy" content="default-src '"'"'self'"'"'" />\n'
+  fi
+  printf '<script type="module" crossorigin src="/assets/index-%s.js"></script>\n' "$key"
+  printf '<link rel="stylesheet" href="/assets/index-%s.css"></head></html>\n' "$key"
+}
+
+handle_psql() {
+  local sql="" file="" sha="" input
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -c) sql=$2; shift 2 ;;
+      -v)
+        case $2 in
+          mig_file=*) file=${2#mig_file=} ;;
+          mig_sha=*) sha=${2#mig_sha=} ;;
+        esac
+        shift 2
+        ;;
+      *) shift ;;
+    esac
+  done
+  if [[ -n $sql ]]; then
+    case $sql in
+      *"to_regclass('public.schema_migrations')"*)
+        if [[ -f $state/ledger_exists ]]; then echo t; else echo f; fi
+        ;;
+      *"count(*) FROM public.schema_migrations"*)
+        grep -c . "$state/ledger.tsv" || true
+        ;;
+      *"SELECT filename, sha256 FROM public.schema_migrations"*)
+        cut -f1,2 "$state/ledger.tsv"
+        ;;
+      *"to_regclass('public."*)
+        local name=${sql#*to_regclass(\'public.}
+        name=${name%%\'*}
+        if grep -qx "relation $name" "$state/objects.txt"; then echo t; else echo f; fi
+        ;;
+      *pg_extension*)
+        local ext=${sql#*extname = \'}
+        ext=${ext%%\'*}
+        grep -cx "extension $ext" "$state/objects.txt" || true
+        ;;
+      *information_schema.columns*)
+        local table=${sql#*table_name = \'} column=${sql#*column_name = \'}
+        table=${table%%\'*}
+        column=${column%%\'*}
+        grep -cx "column $table $column" "$state/objects.txt" || true
+        ;;
+      *)
+        echo "stub psql: unhandled query: $sql" >&2
+        exit 3
+        ;;
+    esac
+    return 0
+  fi
+  input=$(cat)
+  printf '%s\n' "$input" >>"$state/psql-input.log"
+  if [[ $input == *"CREATE TABLE IF NOT EXISTS public.schema_migrations"* ]]; then
+    touch "$state/ledger_exists"
+  fi
+  if [[ -n $file ]]; then
+    if [[ $file == "${STUB_MIGRATION_FAIL:-}" ]]; then
+      echo "ERROR:  stub migration failure in $file" >&2
+      exit 3
+    fi
+    printf '%s\t%s\tf\n' "$file" "$sha" >>"$state/ledger.tsv"
+    if [[ $input == *"CREATE TABLE IF NOT EXISTS revoked_session_tokens"* ]]; then
+      echo "relation revoked_session_tokens" >>"$state/objects.txt"
+    fi
+  fi
+  sed -n "s/^INSERT INTO public.schema_migrations (filename, sha256, baseline) VALUES ('\([^']*\)', '\([^']*\)', true);$/\1\t\2\tt/p" <<<"$input" >>"$state/ledger.tsv"
+}
+
+compose() {
+  local sub svc
+  while [[ $1 == -f ]]; do shift 2; done
+  sub=$1
+  shift
+  case $sub in
+    version) echo "Docker Compose version v2.stub" ;;
+    ps)
+      [[ $1 == -q ]] && shift
+      if [[ -f $state/containers/$1 ]]; then echo "cid-$1"; fi
+      ;;
+    port)
+      case $1 in
+        api) echo "127.0.0.1:${STUB_API_HOST_PORT:-8110}" ;;
+        web) echo "127.0.0.1:${STUB_WEB_HOST_PORT:-3110}" ;;
+      esac
+      ;;
+    exec)
+      [[ $1 == -T ]] && shift
+      svc=$1
+      shift
+      if [[ $svc != postgres ]]; then
+        echo "stub: exec into unexpected service $svc" >&2
+        exit 1
+      fi
+      case $1 in
+        pg_restore) cat >/dev/null ;;
+        sh)
+          if [[ $3 == *pg_dump* ]]; then
+            printf 'PGDMP-stub-dump\n'
+          else
+            shift 4
+            handle_psql "$@"
+          fi
+          ;;
+        *) echo "stub: unexpected exec $*" >&2; exit 1 ;;
+      esac
+      ;;
+    build)
+      if [[ -n ${STUB_BUILD_FAIL:-} ]]; then
+        echo "stub: build failed" >&2
+        exit 1
+      fi
+      local sha key
+      sha=$(env_git_sha)
+      for svc in "$@"; do
+        case $svc in
+          api) tag_set cursor-sync-api "sha256:api-$sha" ;;
+          web)
+            key=$sha
+            if [[ -n ${STUB_WEB_SAME_BUNDLE:-} ]]; then
+              key=$(cat "$state/containers/web")
+              key=${key#sha256:web-}
+            fi
+            tag_set cursor-sync-web "sha256:web-$key"
+            ;;
+          *) echo "stub: build of unexpected service $svc" >&2; exit 1 ;;
+        esac
+      done
+      ;;
+    up)
+      touch "$state/up_called"
+      for svc in "$@"; do
+        case $svc in
+          -*) ;;
+          api | web) tag_get "cursor-sync-$svc" >"$state/containers/$svc" ;;
+          *) echo "stub: up of unexpected service $svc" >&2; exit 1 ;;
+        esac
+      done
+      ;;
+    *) echo "stub: unsupported compose subcommand $sub" >&2; exit 1 ;;
+  esac
+}
+
+case $1 in
+  compose) shift; compose "$@" ;;
+  info) echo "$state" ;;
+  inspect)
+    format=$3
+    svc=${4#cid-}
+    case $format in
+      '{{.State.Running}}') echo true ;;
+      '{{.Config.Image}}') echo "cursor-sync-$svc" ;;
+      '{{.Image}}') cat "$state/containers/$svc" ;;
+      *com.docker.compose.project*) echo cursor-sync ;;
+      *) echo "stub: inspect format $format" >&2; exit 1 ;;
+    esac
+    ;;
+  tag) tag_set "$3" "$(resolve_image "$2")" ;;
+  run)
+    ref=""
+    for arg in "$@"; do
+      if [[ $arg == cursor-sync-* ]]; then ref=$arg; fi
+    done
+    id=$(tag_get "$ref")
+    web_html "${id#sha256:web-}"
+    ;;
+  image)
+    case $2 in
+      inspect) tag_get "$5" ;;
+      ls) awk -F'\t' -v repo="$5" 'index($1, repo ":") == 1 { print substr($1, length(repo) + 2) }' "$state/tags.tsv" | sort -r ;;
+      rm) awk -F'\t' -v ref="$3" '$1 != ref' "$state/tags.tsv" >"$state/tags.tmp" && mv "$state/tags.tmp" "$state/tags.tsv" ;;
+      prune) ;;
+      *) echo "stub: image $2" >&2; exit 1 ;;
+    esac
+    ;;
+  *) echo "stub: unsupported docker command $1" >&2; exit 1 ;;
+esac

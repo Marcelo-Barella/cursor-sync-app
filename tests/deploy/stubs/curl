@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${STUB_STATE:?}
+printf '%s\n' "curl $*" >>"$state/calls.log"
+
+headers=""
+body=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -D) headers=$2; shift 2 ;;
+    -o) body=$2; shift 2 ;;
+    --max-time) shift 2 ;;
+    --) url=$2; shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+
+case $url in
+  */health)
+    id=$(cat "$state/containers/api")
+    sha=${id#sha256:api-}
+    if [[ $sha == "${STUB_API_BROKEN_SHA:-}" ]] || [[ -n ${STUB_API_BROKEN_AFTER_UP:-} && -f $state/up_called ]]; then
+      echo "curl: (7) Failed to connect" >&2
+      exit 7
+    fi
+    printf '{"status":"ok","version":"0.1.0","gitSha":"%s"}' "$sha"
+    ;;
+  *)
+    id=$(cat "$state/containers/web")
+    key=${id#sha256:web-}
+    {
+      printf 'HTTP/1.1 200 OK\r\n'
+      if [[ $key != "${STUB_NO_CSP_KEY:-oldbundle}" ]]; then
+        printf "Content-Security-Policy: default-src 'self'\r\n"
+      fi
+      printf '\r\n'
+    } >"${headers:-/dev/null}"
+    {
+      printf '<!doctype html><html><head>\n'
+      if [[ $key != "${STUB_NO_CSP_KEY:-oldbundle}" ]]; then
+        printf '<meta http-equiv="Content-Security-Policy" content="default-src '"'"'self'"'"'" />\n'
+      fi
+      printf '<script type="module" crossorigin src="/assets/index-%s.js"></script></head></html>\n' "$key"
+    } >"${body:-/dev/stdout}"
+    ;;
+esac
