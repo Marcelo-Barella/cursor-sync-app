@@ -254,7 +254,7 @@ authRoutes.post("/resend-verification", async (c) => {
     userId = user.id;
     userEmail = user.email;
     if (isEmailVerified(user.email_verified_at)) {
-      return c.json({ sent: true, alreadyVerified: true });
+      return c.json({ sent: true });
     }
   }
 
