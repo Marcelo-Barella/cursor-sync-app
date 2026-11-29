@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { getMe } from "./api";
+import { AuthApiError } from "./authErrors";
 import { readToken, saveToken } from "./auth";
 import {
   broadcastAuthLogin,
@@ -96,8 +97,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setEmail(me.email);
         setMemorySession(stored, me.email);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) {
+          return;
+        }
+        const authFailure =
+          error instanceof AuthApiError &&
+          (error.status === 401 || error.status === 403);
+        if (!authFailure || readToken() !== stored) {
           return;
         }
         void runLogout({ redirectToLogin: false }).then(() => {

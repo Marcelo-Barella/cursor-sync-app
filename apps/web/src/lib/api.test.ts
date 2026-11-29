@@ -72,9 +72,13 @@ describe("api auth", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await getMe("jwt");
-    expect(fetchMock).toHaveBeenCalledWith("https://build.example.com/auth/me", {
-      headers: { Authorization: "Bearer jwt" },
-    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://build.example.com/auth/me",
+      expect.objectContaining({
+        headers: { Authorization: "Bearer jwt" },
+        signal: expect.any(AbortSignal),
+      })
+    );
     expect(getBuildTimeOnlyApiBaseUrlForAuth).toHaveBeenCalled();
     expect(getApiBaseUrlForAuth).not.toHaveBeenCalled();
   });

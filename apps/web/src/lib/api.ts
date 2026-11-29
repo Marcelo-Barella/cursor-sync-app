@@ -247,9 +247,42 @@ export async function resendVerificationEmail(
 
 export async function getMe(token: string): Promise<MeResponse> {
   const base = requireBuildTimeOnlyApiBaseUrl();
-  const response = await fetch(`${base}/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), AUTH_FETCH_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetch(`${base}/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new AuthApiError("timeout", messageForAuthErrorCategory("timeout"));
+    }
+    throw new AuthApiError("network", messageForAuthErrorCategory("network"));
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    await parseJson(response).catch(() => undefined);
+    throw new AuthApiError(
+      "invalid_credentials",
+      messageForAuthErrorCategory("invalid_credentials"),
+      response.status
+    );
+  }
+
+  if (!response.ok) {
+    const category: AuthErrorCategory =
+      response.status === 404 || response.status === 502 || response.status === 503
+        ? "unavailable"
+        : "server";
+    await parseJson(response).catch(() => undefined);
+    throw new AuthApiError(category, messageForAuthErrorCategory(category), response.status);
+  }
+
   return parseJson(response);
 }
 
