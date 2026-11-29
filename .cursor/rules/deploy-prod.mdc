@@ -1,0 +1,14 @@
+---
+description: Production deploy pipeline to the Contabo VPS (workflow, SSH forced-command wrapper, deploy script, migrations ledger)
+globs: .github/workflows/deploy-prod.yml,.github/workflows/deploy-scripts.yml,.github/workflows/api-tests.yml,scripts/deploy-*.sh,tests/deploy/**,db/init/*.sql,db/deploy/*.sql,docs/deploy-prod.md
+alwaysApply: false
+---
+
+# Production deploy
+
+- `docs/deploy-prod.md` is the source of truth. Update it whenever the workflow, `scripts/deploy-prod.sh`, `scripts/deploy-wrapper.sh` or the ledger changes.
+- The deploy may only build and recreate the `api` and `web` compose services (`up -d --no-deps`). `postgres` is read-only (`exec pg_dump`/`psql`). Never add `down`, `restart`, `rm`, `--remove-orphans`, host nginx changes, or commands that touch other containers on the VPS.
+- The runner sends only a validated 40-hex SHA over SSH. The wrapper validates it again, requires it to be reachable from `origin/main`, and runs `origin/main:scripts/deploy-prod.sh`. Never pass secrets or extra arguments on the SSH command line.
+- Pin every action to a full commit SHA with a version comment. Keep `permissions: contents: read`, `environment: production`, the `deploy-prod` concurrency group (no cancel), and `timeout-minutes` on every job.
+- `db/init/*.sql` files are DBA-owned and immutable once applied, because the `schema_migrations` sha256 guard blocks deploys if one changes. Add new numbered files only. No `BEGIN`/`COMMIT` inside a file, and no `CONCURRENTLY`.
+- Keep the scripts `shellcheck`-clean and the workflows `actionlint`-clean, and cover new deploy behavior in `tests/deploy/deploy-prod.bats` through the `docker`/`curl` PATH shims.
