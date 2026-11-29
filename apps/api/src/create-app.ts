@@ -9,14 +9,23 @@ import { configsRoutes } from "./routes/configs.js";
 import { keysRoutes } from "./routes/keys.js";
 import { loginRoutes } from "./routes/login.js";
 import { storageRoutes } from "./routes/storage.js";
+import { telemetryRoutes } from "./routes/telemetry.js";
 
 export function createApp() {
   const app = new Hono();
 
+  app.use("*", async (c, next) => {
+    const origin = c.req.header("origin");
+    if (c.req.method === "OPTIONS" && origin && !resolveCorsOrigin(origin)) {
+      return c.body(null, 403);
+    }
+    await next();
+  });
+
   app.use(
     "*",
     cors({
-      origin: (origin) => resolveCorsOrigin(origin),
+      origin: (origin) => resolveCorsOrigin(origin || undefined),
       allowMethods: ["GET", "POST", "PUT", "OPTIONS"],
       allowHeaders: ["Content-Type", "Authorization"],
     })
@@ -37,6 +46,7 @@ export function createApp() {
   app.route("/configs", configsRoutes);
   app.route("/v1/keys", keysRoutes);
   app.route("/v1/storage", storageRoutes);
+  app.route("/v1/telemetry", telemetryRoutes);
   app.route("/", loginRoutes);
 
   return app;

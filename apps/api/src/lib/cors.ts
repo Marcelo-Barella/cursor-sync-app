@@ -1,79 +1,220 @@
-function parseHttpsOrigin(origin: string): URL | null {
+const CORS_REJECT_WARN_INTERVAL_MS = 60_000;
+let lastCorsRejectWarnAt = 0;
+
+export type CorsAllowlistParseResult =
+  | { ok: true; origin: string }
+  | { ok: false; reason: string };
+
+function isLoopbackHost(hostname: string): boolean {
+  if (hostname === "localhost" || hostname === "[::1]") {
+    return true;
+  }
+  if (hostname === "127.0.0.1") {
+    return true;
+  }
+  return /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+function parseOriginLike(value: string): URL | null {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("*")) {
+    return null;
+  }
+
+  let url: URL;
   try {
-    const url = new URL(origin);
-    if (url.protocol !== "https:") {
-      return null;
-    }
-    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-      return null;
-    }
-    return url;
+    url = new URL(trimmed);
   } catch {
     return null;
   }
+
+  if (url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+
+  const path = url.pathname;
+  if (path !== "" && path !== "/") {
+    return null;
+  }
+
+  if (url.protocol === "https:") {
+    return url;
+  }
+
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) {
+    return url;
+  }
+
+  return null;
 }
 
-export function originMatchesAllowedPattern(origin: string, pattern: string): boolean {
-  const trimmed = pattern.trim();
-  if (!trimmed.startsWith("*")) {
-    return false;
+export function parseCorsAllowlistEntry(entry: string): CorsAllowlistParseResult {
+  const trimmed = entry.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "empty entry" };
+  }
+  if (trimmed.includes("*")) {
+    return { ok: false, reason: "wildcards are not allowed" };
   }
 
-  const suffix = trimmed.slice(1);
-  if (!suffix || suffix.includes("*")) {
-    return false;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "invalid origin URL" };
   }
 
-  const url = parseHttpsOrigin(origin);
-  if (!url) {
-    return false;
+  if (url.username || url.password || url.search || url.hash) {
+    return { ok: false, reason: "origin must not include userinfo, query, or fragment" };
   }
 
-  const host = url.hostname;
-  if (!host.endsWith(suffix) || host.length <= suffix.length) {
-    return false;
+  if (url.pathname !== "" && url.pathname !== "/") {
+    return { ok: false, reason: "origin must not include a path" };
   }
 
-  const prefix = host.slice(0, host.length - suffix.length);
-  if (!prefix || !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(prefix)) {
-    return false;
+  if (url.protocol === "https:") {
+    return { ok: true, origin: url.origin };
   }
 
-  return true;
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) {
+    return { ok: true, origin: url.origin };
+  }
+
+  return {
+    ok: false,
+    reason: "origin must be https, or http only for localhost or 127.0.0.1",
+  };
 }
 
-function matchesAnyOriginPattern(origin: string, patternsRaw: string): boolean {
-  const patterns = patternsRaw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+export function parseCorsAllowedOrigins(raw: string): {
+  allowed: string[];
+  rejected: Array<{ entry: string; reason: string }>;
+} {
+  const allowed: string[] = [];
+  const rejected: Array<{ entry: string; reason: string }> = [];
 
-  return patterns.some((pattern) => originMatchesAllowedPattern(origin, pattern));
+  for (const entry of raw.split(",")) {
+    const parsed = parseCorsAllowlistEntry(entry);
+    if (parsed.ok) {
+      if (!allowed.includes(parsed.origin)) {
+        allowed.push(parsed.origin);
+      }
+    } else {
+      rejected.push({ entry: entry.trim(), reason: parsed.reason });
+    }
+  }
+
+  return { allowed, rejected };
+}
+
+export function isCorsAllowlistConfigured(): boolean {
+  return parseCorsAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS ?? "").allowed.length > 0;
+}
+
+function getAllowedOriginsFromEnv(): string[] {
+  const raw = process.env.CORS_ALLOWED_ORIGINS?.trim();
+  if (!raw) {
+    return [];
+  }
+  return parseCorsAllowedOrigins(raw).allowed;
+}
+
+export function findInsecureHttpCorsOriginsInProduction(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  if (env.NODE_ENV !== "production") {
+    return [];
+  }
+  const raw = env.CORS_ALLOWED_ORIGINS?.trim();
+  if (!raw) {
+    return [];
+  }
+  const { allowed } = parseCorsAllowedOrigins(raw);
+  const insecure: string[] = [];
+  for (const origin of allowed) {
+    try {
+      const url = new URL(origin);
+      if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+        insecure.push(origin);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return insecure;
+}
+
+export function logCorsStartup(): void {
+  const patternsRaw = process.env.CORS_ALLOWED_ORIGIN_PATTERNS?.trim();
+  if (patternsRaw) {
+    console.warn(
+      "CORS_ALLOWED_ORIGIN_PATTERNS is set but ignored; use exact origins in CORS_ALLOWED_ORIGINS only"
+    );
+  }
+
+  const raw = process.env.CORS_ALLOWED_ORIGINS?.trim();
+  if (!raw) {
+    console.error(
+      "CORS_ALLOWED_ORIGINS is unset or empty: cross-origin browser access is denied (fail closed)"
+    );
+    return;
+  }
+
+  const { rejected } = parseCorsAllowedOrigins(raw);
+  for (const { entry, reason } of rejected) {
+    console.error(`CORS_ALLOWED_ORIGINS rejected entry "${entry}": ${reason}`);
+  }
+
+  if (parseCorsAllowedOrigins(raw).allowed.length === 0) {
+    console.error(
+      "CORS_ALLOWED_ORIGINS has no valid entries: cross-origin browser access is denied (fail closed)"
+    );
+  }
+
+  const insecure = findInsecureHttpCorsOriginsInProduction();
+  if (insecure.length > 0) {
+    console.error(
+      `CORS_ALLOWED_ORIGINS in production includes non-HTTPS origins (non-loopback): ${insecure.join(", ")}`
+    );
+  }
+}
+
+function warnCorsOriginRejectedUnsetAllowlist(origin: string): void {
+  const now = Date.now();
+  if (now - lastCorsRejectWarnAt < CORS_REJECT_WARN_INTERVAL_MS) {
+    return;
+  }
+  lastCorsRejectWarnAt = now;
+  console.warn(
+    `CORS rejected Origin ${origin} because CORS_ALLOWED_ORIGINS is unset or empty`
+  );
+}
+
+export function resetCorsRejectWarnForTests(): void {
+  lastCorsRejectWarnAt = 0;
 }
 
 export function resolveCorsOrigin(requestOrigin: string | undefined): string | null {
-  const raw = process.env.CORS_ALLOWED_ORIGINS?.trim();
-  const patternsRaw = process.env.CORS_ALLOWED_ORIGIN_PATTERNS?.trim();
+  const allowed = getAllowedOriginsFromEnv();
 
-  if (!raw) {
-    return requestOrigin ?? "*";
+  if (allowed.length === 0) {
+    if (requestOrigin) {
+      warnCorsOriginRejectedUnsetAllowlist(requestOrigin);
+    }
+    return null;
   }
-
-  const allowed = raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 
   if (!requestOrigin) {
     return allowed[0] ?? null;
   }
 
-  if (allowed.includes(requestOrigin)) {
-    return requestOrigin;
+  const requestUrl = parseOriginLike(requestOrigin);
+  if (!requestUrl) {
+    return null;
   }
 
-  if (patternsRaw && matchesAnyOriginPattern(requestOrigin, patternsRaw)) {
-    return requestOrigin;
+  if (allowed.includes(requestUrl.origin)) {
+    return requestUrl.origin;
   }
 
   return null;

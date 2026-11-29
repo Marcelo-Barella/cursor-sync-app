@@ -30,10 +30,18 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function loginFormHtml(redirectUri: string, error?: string): string {
+function loginFormHtml(
+  redirectUri: string,
+  error?: string,
+  state?: string
+): string {
   const errorBlock = error
     ? `<p style="color:#b00020">${escapeHtml(error)}</p>`
     : "";
+  const stateInput =
+    state !== undefined
+      ? `<input type="hidden" name="state" value="${escapeHtml(state)}">`
+      : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -47,6 +55,7 @@ function loginFormHtml(redirectUri: string, error?: string): string {
   ${errorBlock}
   <form method="post" action="/login">
     <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
+    ${stateInput}
     <p>
       <label for="email">Email</label><br>
       <input id="email" name="email" type="email" required autocomplete="username">
@@ -79,11 +88,18 @@ function loginSuccessHtml(redirectWithCode: string, code: string): string {
 </html>`;
 }
 
-function buildSuccessRedirect(code: string, redirectUri: string): string {
+function buildSuccessRedirect(
+  code: string,
+  redirectUri: string,
+  state?: string
+): string {
   const params = new URLSearchParams({
     code,
     redirect_uri: redirectUri,
   });
+  if (state !== undefined && state !== "") {
+    params.set("state", state);
+  }
   return `/login/success?${params.toString()}`;
 }
 
@@ -157,7 +173,8 @@ loginRoutes.get("/login", (c) => {
   if (!isAllowedRedirectUri(redirectUri)) {
     return c.html(invalidRedirectHtml(), 400);
   }
-  return c.html(loginFormHtml(redirectUri));
+  const state = c.req.query("state");
+  return c.html(loginFormHtml(redirectUri, undefined, state));
 });
 
 loginRoutes.get("/login/success", (c) => {
@@ -166,7 +183,8 @@ loginRoutes.get("/login/success", (c) => {
   if (!code || !isAllowedRedirectUri(redirectUri)) {
     return c.html(invalidRedirectHtml(), 400);
   }
-  const redirectWithCode = appendCodeToRedirectUri(redirectUri, code);
+  const state = c.req.query("state");
+  const redirectWithCode = appendCodeToRedirectUri(redirectUri, code, state);
   return c.html(loginSuccessHtml(redirectWithCode, code));
 });
 
@@ -193,7 +211,14 @@ loginRoutes.post("/login", async (c) => {
     if (wantsJson(c) || isJsonRequest) {
       return c.json({ error: "Invalid email or password" }, 400);
     }
-    return c.html(loginFormHtml(redirectUri, "Invalid email or password"), 400);
+    const stateFromRaw =
+      typeof raw === "object" && raw !== null && "state" in raw
+        ? String(raw.state)
+        : undefined;
+    return c.html(
+      loginFormHtml(redirectUri, "Invalid email or password", stateFromRaw),
+      400
+    );
   }
 
   const {
@@ -215,7 +240,7 @@ loginRoutes.post("/login", async (c) => {
       return c.json({ error: "Invalid email or password" }, 401);
     }
     return c.html(
-      loginFormHtml(validRedirectUri, "Invalid email or password"),
+      loginFormHtml(validRedirectUri, "Invalid email or password", state),
       401
     );
   }
@@ -231,5 +256,5 @@ loginRoutes.post("/login", async (c) => {
     });
   }
 
-  return c.redirect(buildSuccessRedirect(code, validRedirectUri), 302);
+  return c.redirect(buildSuccessRedirect(code, validRedirectUri, state), 302);
 });

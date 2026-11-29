@@ -1,12 +1,14 @@
-import { API_BASE_STORAGE_KEY } from "./apiBase";
-
-type StorageLike = Pick<Storage, "removeItem">;
+import {
+  API_BASE_STORAGE_KEY,
+  LEGACY_API_BASE_STORAGE_KEYS,
+  notifyApiBaseChanged,
+} from "./apiBase";
 
 export function purgeStoredApiOverrides(
-  storage: StorageLike = localStorage
+  storage: Storage = localStorage
 ): void {
-  if (typeof storage === "undefined" || !storage) {
-    return;
+  for (const key of LEGACY_API_BASE_STORAGE_KEYS) {
+    storage.removeItem(key);
   }
   storage.removeItem(API_BASE_STORAGE_KEY);
 }
@@ -15,23 +17,25 @@ export function stripApiQueryParamFromLocation(): void {
   if (typeof window === "undefined") {
     return;
   }
-  const params = new URLSearchParams(window.location.search);
-  if (!params.has("api")) {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("api")) {
     return;
   }
-  params.delete("api");
-  const query = params.toString();
-  const next =
-    window.location.pathname +
-    (query ? `?${query}` : "") +
-    window.location.hash;
+  url.searchParams.delete("api");
+  const query = url.searchParams.toString();
+  const next = `${url.pathname}${query ? `?${query}` : ""}${url.hash}`;
   window.history.replaceState(null, "", next);
 }
 
-export function bootstrapApiBaseFromLocation(): void {
+export async function bootstrapApiBaseFromLocation(): Promise<void> {
   if (typeof window === "undefined") {
     return;
   }
   purgeStoredApiOverrides();
+  if (import.meta.env.DEV) {
+    const { applyDevApiQueryParamFromLocation } = await import("./apiBase.dev");
+    applyDevApiQueryParamFromLocation();
+  }
   stripApiQueryParamFromLocation();
+  notifyApiBaseChanged();
 }
