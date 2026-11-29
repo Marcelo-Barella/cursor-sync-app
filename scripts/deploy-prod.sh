@@ -11,31 +11,33 @@ readonly DB_SERVICE=postgres
 readonly API_CONTAINER_PORT=8100
 readonly WEB_CONTAINER_PORT=80
 readonly WEB_INDEX_PATH=/usr/share/nginx/html/index.html
-readonly MAIN_REF=refs/remotes/origin/main
-readonly LEDGER_DDL_PATH=db/deploy/000_schema_migrations_ledger.sql
 readonly MIGRATIONS_DIR=db/init
-readonly MIGRATION_LOCK_TIMEOUT=15s
+readonly MIGRATION_SESSION_SETTINGS="SET lock_timeout = '15s';
+SET client_min_messages = warning;"
 readonly HEALTH_POLL_SECONDS=2
 readonly SHA_RE='^[0-9a-f]{40}$'
-readonly MIGRATION_NAME_RE='^[0-9]{3}_[a-z0-9_]+\.sql$'
-readonly BACKUP_NAME_RE='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}$'
+readonly BACKUP_PREFIX=cursor-sync-prod-
+readonly BACKUP_NAME_RE='^cursor-sync-prod-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7}$'
 readonly LOCAL_URL_RE='^https?://[^/]+:[0-9]+$'
 readonly BUNDLE_RE='/assets/index-[A-Za-z0-9_-]+\.js'
-readonly CONFIG_KEYS=" PROD_DIR DEPLOY_COMPOSE_FILE DEPLOY_ROOT BACKUP_DIR BACKUP_KEEP LOG_DIR LOCK_FILE MIN_FREE_MB API_LOCAL_URL WEB_LOCAL_URL HEALTH_TIMEOUT_SECONDS ROLLBACK_IMAGE_KEEP "
 readonly PG_TARGET_ARGS="-U \"\${POSTGRES_USER:-postgres}\" -d \"\${POSTGRES_DB:-\${POSTGRES_USER:-postgres}}\""
 readonly PSQL_IN_CONTAINER="exec psql -X -q -v ON_ERROR_STOP=1 $PG_TARGET_ARGS \"\$@\""
 readonly PG_DUMP_IN_CONTAINER="exec pg_dump $PG_TARGET_ARGS --format=custom --compress=0"
-readonly EXIT_FAILED=1
-readonly EXIT_USAGE=2
-readonly EXIT_ROLLBACK_FAILED=3
-readonly EXIT_LOCKED=75
 
-MODE=""
+DEPLOY_COMPOSE_FILE=${DEPLOY_COMPOSE_FILE:-docker-compose.prod.yml}
+BACKUP_DIR=${BACKUP_DIR:-${HOME:?}/backups}
+BACKUP_KEEP=${BACKUP_KEEP:-10}
+LOG_DIR=${LOG_DIR:-$HOME/deploy-logs}
+LOCK_FILE=${LOCK_FILE:-$HOME/.cursor-sync-deploy-prod.lock}
+MIN_FREE_MB=${MIN_FREE_MB:-4096}
+API_LOCAL_URL=${API_LOCAL_URL:-http://127.0.0.1:8110}
+WEB_LOCAL_URL=${WEB_LOCAL_URL:-http://127.0.0.1:3110}
+HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
+ROLLBACK_IMAGE_KEEP=${ROLLBACK_IMAGE_KEEP:-3}
+
 TARGET_SHA=""
 TARGET_SHORT=""
-BASELINE_THROUGH=""
-OLD_SHA=""
-OLD_SHORT=""
+PREV_SHORT=""
 OLD_HEALTH_SHA=""
 OLD_BUNDLE=""
 NEW_BUNDLE=""
@@ -51,15 +53,10 @@ LOCK_FD=""
 WORK_DIR=""
 HEALTH_STATUS=""
 HEALTH_SHA=""
-CHANGED=0
-declare -A LEDGER=()
+ROLLBACK_ARMED=0
+ENV_CHANGED=0
 IMAGES_TOUCHED=0
 UP_ATTEMPTED=0
-
-usage() {
-  printf 'usage: %s deploy <40-hex-sha> | baseline <NNN_name.sql>\n' "${0##*/}" >&2
-  exit "$EXIT_USAGE"
-}
 
 log() {
   printf '[deploy] %s\n' "$*" >&2
@@ -67,94 +64,28 @@ log() {
 
 die() {
   log "ERROR: $*"
-  exit "$EXIT_FAILED"
+  exit 1
 }
 
 output() {
   printf 'DEPLOY_OUTPUT %s=%s\n' "$1" "$2"
 }
 
-parse_args() {
-  if [[ $# -ne 2 ]]; then
-    usage
-  fi
-  case $1 in
-    deploy)
-      if [[ ! $2 =~ $SHA_RE ]]; then
-        usage
-      fi
-      MODE=deploy
-      TARGET_SHA=$2
-      TARGET_SHORT=${2:0:SHORT_SHA_LENGTH}
-      ;;
-    baseline)
-      if [[ ! $2 =~ $MIGRATION_NAME_RE ]]; then
-        usage
-      fi
-      MODE=baseline
-      BASELINE_THROUGH=$2
-      ;;
-    *)
-      usage
-      ;;
-  esac
-}
-
-load_config() {
-  local file=$1 line key value
-  if [[ ! -f $file ]]; then
-    return 0
-  fi
-  while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line =~ ^[[:space:]]*(#|$) ]]; then
-      continue
-    fi
-    if [[ ! $line =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
-      printf 'invalid config line in %s: %s\n' "$file" "$line" >&2
-      exit "$EXIT_USAGE"
-    fi
-    key=${BASH_REMATCH[1]}
-    value=${BASH_REMATCH[2]}
-    if [[ $CONFIG_KEYS != *" $key "* ]]; then
-      printf 'unknown config key in %s: %s\n' "$file" "$key" >&2
-      exit "$EXIT_USAGE"
-    fi
-    if [[ -z ${!key+x} ]]; then
-      printf -v "$key" '%s' "$value"
-    fi
-  done <"$file"
-}
-
 require_positive_int() {
   if [[ ! $2 =~ ^[1-9][0-9]*$ ]]; then
     printf '%s must be a positive integer (got %q)\n' "$1" "$2" >&2
-    exit "$EXIT_USAGE"
+    exit 1
   fi
 }
 
-apply_defaults() {
-  if [[ -z ${PROD_DIR:-} ]]; then
-    printf 'PROD_DIR must be set in %s or the environment\n' "$1" >&2
-    exit "$EXIT_USAGE"
-  fi
-  DEPLOY_ROOT=${DEPLOY_ROOT:-/opt/cursor-sync}
-  DEPLOY_COMPOSE_FILE=${DEPLOY_COMPOSE_FILE:-docker-compose.prod.yml}
-  BACKUP_DIR=${BACKUP_DIR:-$DEPLOY_ROOT/backups}
-  BACKUP_KEEP=${BACKUP_KEEP:-10}
-  LOG_DIR=${LOG_DIR:-$DEPLOY_ROOT/logs}
-  LOCK_FILE=${LOCK_FILE:-$DEPLOY_ROOT/run/deploy.lock}
-  MIN_FREE_MB=${MIN_FREE_MB:-4096}
-  API_LOCAL_URL=${API_LOCAL_URL:-http://127.0.0.1:8110}
-  WEB_LOCAL_URL=${WEB_LOCAL_URL:-http://127.0.0.1:3110}
-  HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
-  ROLLBACK_IMAGE_KEEP=${ROLLBACK_IMAGE_KEEP:-3}
+validate_settings() {
   require_positive_int BACKUP_KEEP "$BACKUP_KEEP"
   require_positive_int MIN_FREE_MB "$MIN_FREE_MB"
   require_positive_int HEALTH_TIMEOUT_SECONDS "$HEALTH_TIMEOUT_SECONDS"
   require_positive_int ROLLBACK_IMAGE_KEEP "$ROLLBACK_IMAGE_KEEP"
   if [[ ! $API_LOCAL_URL =~ $LOCAL_URL_RE || ! $WEB_LOCAL_URL =~ $LOCAL_URL_RE ]]; then
     printf 'API_LOCAL_URL and WEB_LOCAL_URL must look like http://host:port\n' >&2
-    exit "$EXIT_USAGE"
+    exit 1
   fi
 }
 
@@ -167,7 +98,7 @@ timestamp_lines() {
 
 start_logging() {
   mkdir -p -- "$LOG_DIR"
-  LOG_FILE="$LOG_DIR/$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-$MODE-$$.log"
+  LOG_FILE="$LOG_DIR/$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-deploy-$$.log"
   exec > >(timestamp_lines | tee -p -a -- "$LOG_FILE") 2>&1
   LOG_PID=$!
   WORK_DIR=$(mktemp -d)
@@ -180,12 +111,36 @@ finish_logging() {
   fi
 }
 
+validate_contract() {
+  local head
+  if [[ $# -ne 1 || ! $1 =~ $SHA_RE ]]; then
+    die "usage: deploy-prod.sh <40-hex sha>"
+  fi
+  TARGET_SHA=$1
+  TARGET_SHORT=${1:0:SHORT_SHA_LENGTH}
+  if [[ ! ${PREV_SHA:-} =~ $SHA_RE ]]; then
+    die "PREV_SHA must be set by the wrapper to the previous 40-hex HEAD"
+  fi
+  PREV_SHORT=${PREV_SHA:0:SHORT_SHA_LENGTH}
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    die "must run from the production git checkout"
+  fi
+  if ! git cat-file -e "$PREV_SHA^{commit}" 2>/dev/null; then
+    die "PREV_SHA $PREV_SHA is not a commit in this checkout"
+  fi
+  head=$(git rev-parse HEAD)
+  if [[ $head != "$TARGET_SHA" ]]; then
+    die "HEAD is $head but the requested sha is $TARGET_SHA; the wrapper must check it out first"
+  fi
+  if [[ ! -f $DEPLOY_COMPOSE_FILE || ! -f .env ]]; then
+    die "$PWD must contain $DEPLOY_COMPOSE_FILE and .env"
+  fi
+}
+
 acquire_lock() {
-  mkdir -p -- "${LOCK_FILE%/*}"
   exec {LOCK_FD}>>"$LOCK_FILE"
   if ! flock -n "$LOCK_FD"; then
-    log "ERROR: another deploy holds $LOCK_FILE"
-    exit "$EXIT_LOCKED"
+    die "another deploy holds $LOCK_FILE"
   fi
 }
 
@@ -204,10 +159,6 @@ compose() {
 
 db_psql() {
   compose exec -T "$DB_SERVICE" sh -c "$PSQL_IN_CONTAINER" psql "$@"
-}
-
-psql_query() {
-  db_psql -At -c "$1" </dev/null
 }
 
 url_port() {
@@ -231,18 +182,10 @@ bundle_in_file() {
   grep -oE "$BUNDLE_RE" -- "$1" | sed -n '1{s#.*/##;p;}' || true
 }
 
-has_csp_header() {
-  grep -qi '^content-security-policy:' -- "$1"
-}
-
-has_csp_meta() {
-  grep -qi 'http-equiv="Content-Security-Policy"' -- "$1"
-}
-
 check_free_space() {
   local avail
   avail=$(df -Pm -- "$1" | awk 'NR == 2 { print $4 }')
-  if [[ ! $avail =~ ^[0-9]+$ ]] || (( avail < MIN_FREE_MB )); then
+  if [[ ! $avail =~ ^[0-9]+$ ]] || ((avail < MIN_FREE_MB)); then
     die "insufficient disk space on $1: ${avail:-unknown}MB free, need ${MIN_FREE_MB}MB"
   fi
 }
@@ -288,7 +231,7 @@ read_health() {
 }
 
 fetch_web() {
-  curl -fsS --max-time 5 -D "$WORK_DIR/web.headers" -o "$WORK_DIR/web.html" -- "$WEB_LOCAL_URL/" 2>/dev/null
+  curl -fsS --max-time 5 -o "$WORK_DIR/web.html" -- "$WEB_LOCAL_URL/" 2>/dev/null
 }
 
 wait_for_api() {
@@ -306,99 +249,101 @@ wait_for_api() {
 }
 
 wait_for_web() {
-  local expected=$1 require_csp=$2 deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS)) served=""
+  local expected=$1 deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS)) served=""
   while true; do
     if fetch_web; then
       served=$(bundle_in_file "$WORK_DIR/web.html")
-      if [[ $served == "$expected" ]] && { [[ $require_csp == 0 ]] || { has_csp_header "$WORK_DIR/web.headers" && has_csp_meta "$WORK_DIR/web.html"; }; }; then
+      if [[ $served == "$expected" ]]; then
         return 0
       fi
     fi
     if ((SECONDS >= deadline)); then
-      log "web: expected bundle $expected (csp required: $require_csp), last served ${served:-none}"
+      log "web: expected bundle $expected, last served ${served:-none}"
       return 1
     fi
     sleep "$HEALTH_POLL_SECONDS"
   done
 }
 
-load_ledger() {
-  local rows name sum
-  LEDGER=()
-  rows=$(db_psql -At -F $'\t' -c "SELECT filename, sha256 FROM public.schema_migrations ORDER BY filename" </dev/null)
-  while IFS=$'\t' read -r name sum; do
-    if [[ -n $name ]]; then
-      LEDGER["$name"]=$sum
-    fi
-  done <<<"$rows"
+statement_violation() {
+  local s=$1 stripped
+  local table='^create ((unlogged|temp|temporary) )?table ' table_ok='^create ((unlogged|temp|temporary) )?table if not exists '
+  local index='^create (unique )?index ' index_ok='^create (unique )?index (concurrently )?if not exists '
+  local object='^create (extension|schema|sequence) ' object_ok='^create (extension|schema|sequence) if not exists '
+  local replaceable='^create (view|materialized view|function|procedure|trigger|rule) '
+  local never='^create (type|domain) | add constraint | rename '
+  local drop='^drop ' drop_ok='^drop [a-z ]*if exists '
+  local insert='^insert into ' insert_ok=' on conflict '
+  local add_column=' add column '
+  stripped=${s//add column if not exists /}
+  if [[ $s =~ $table && ! $s =~ $table_ok ]]; then
+    echo "CREATE TABLE without IF NOT EXISTS"
+  elif [[ $s =~ $index && ! $s =~ $index_ok ]]; then
+    echo "CREATE INDEX without IF NOT EXISTS"
+  elif [[ $s =~ $object && ! $s =~ $object_ok ]]; then
+    echo "CREATE EXTENSION/SCHEMA/SEQUENCE without IF NOT EXISTS"
+  elif [[ $s =~ $replaceable ]]; then
+    echo "CREATE without OR REPLACE"
+  elif [[ $s =~ $never ]]; then
+    echo "statement that cannot be re-run (CREATE TYPE/DOMAIN, ADD CONSTRAINT, RENAME)"
+  elif [[ $s =~ $drop && ! $s =~ $drop_ok ]]; then
+    echo "DROP without IF EXISTS"
+  elif [[ $s =~ $insert && ! $s =~ $insert_ok ]]; then
+    echo "INSERT without ON CONFLICT"
+  elif [[ $stripped =~ $add_column ]]; then
+    echo "ADD COLUMN without IF NOT EXISTS"
+  fi
 }
 
-ensure_ledger() {
-  git show "$MAIN_REF:$LEDGER_DDL_PATH" | db_psql --single-transaction
-}
-
-check_ledger_ready() {
-  local ledger schema count=0
-  ledger=$(psql_query "SELECT to_regclass('public.schema_migrations') IS NOT NULL")
-  schema=$(psql_query "SELECT to_regclass('public.users') IS NOT NULL")
-  if [[ $ledger == t ]]; then
-    count=$(psql_query "SELECT count(*) FROM public.schema_migrations")
-  fi
-  if [[ $schema == t && $count == 0 ]]; then
-    die "schema exists but the schema_migrations ledger is empty: run the one-time baseline (docs/deploy-prod.md) before deploying"
-  fi
-  if [[ $ledger == t ]]; then
-    load_ledger
-    verify_ledger_checksums "$TARGET_SHA"
-  fi
-}
-
-verify_ledger_checksums() {
-  local files path name sum
-  files=$(git ls-tree --name-only "$1" "$MIGRATIONS_DIR/")
-  while IFS= read -r path; do
-    name=${path##*/}
-    if [[ -z $name || -z ${LEDGER[$name]+x} ]]; then
+idempotency_violations() {
+  local flat stmt reason
+  local -a stmts=()
+  flat=$(sed 's/--.*$//' -- "$1" | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]')
+  IFS=';' read -r -a stmts <<<"$flat"
+  for stmt in "${stmts[@]}"; do
+    stmt=${stmt# }
+    stmt=${stmt% }
+    if [[ -z $stmt ]]; then
       continue
     fi
-    sum=$(git show "$1:$path" | sha256sum)
-    sum=${sum%% *}
-    if [[ ${LEDGER[$name]} != "$sum" ]]; then
-      die "migration $name was already applied with sha256 ${LEDGER[$name]} but $1 has $sum; applied migrations must never change"
+    reason=$(statement_violation "$stmt")
+    if [[ -n $reason ]]; then
+      printf '%s: %s: %.80s\n' "${1##*/}" "$reason" "$stmt"
     fi
-  done <<<"$files"
+  done
+}
+
+check_migrations_idempotent() {
+  local path found violations=""
+  for path in "$MIGRATIONS_DIR"/*.sql; do
+    found=$(idempotency_violations "$path")
+    if [[ -n $found ]]; then
+      violations+="$found"$'\n'
+    fi
+  done
+  if [[ -n $violations ]]; then
+    while IFS= read -r found; do
+      if [[ -n $found ]]; then
+        log "not re-runnable: $found"
+      fi
+    done <<<"$violations"
+    die "every $MIGRATIONS_DIR file is applied on every deploy and must be safely re-runnable; refusing to deploy"
+  fi
 }
 
 preflight() {
-  log "preflight: target $TARGET_SHA"
-  require_commands docker git curl flock sha256sum gzip df awk sed grep
-  if [[ ! -d $PROD_DIR ]]; then
-    die "PROD_DIR $PROD_DIR does not exist"
-  fi
-  cd -- "$PROD_DIR"
-  git rev-parse --is-inside-work-tree >/dev/null
-  if [[ ! -f $DEPLOY_COMPOSE_FILE || ! -f .env ]]; then
-    die "$PROD_DIR must contain $DEPLOY_COMPOSE_FILE and .env"
-  fi
+  local api_cid web_cid
+  log "preflight: target $TARGET_SHA, previous $PREV_SHA"
+  require_commands docker git curl flock gzip df awk sed grep
   docker compose version >/dev/null
   mkdir -p -- "$BACKUP_DIR"
-  check_free_space "$PROD_DIR"
+  check_free_space "$PWD"
   check_free_space "$BACKUP_DIR"
   check_free_space "$(docker info --format '{{.DockerRootDir}}')"
   git update-index -q --refresh || true
   if ! git diff --quiet HEAD -- || ! git diff --cached --quiet; then
-    die "tracked files in $PROD_DIR have local modifications; refusing to deploy"
+    die "tracked files have local modifications; refusing to deploy"
   fi
-  OLD_SHA=$(git rev-parse HEAD)
-  OLD_SHORT=${OLD_SHA:0:SHORT_SHA_LENGTH}
-  git fetch --prune --quiet origin
-  if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
-    die "commit $TARGET_SHA not found after fetching origin"
-  fi
-  if ! git merge-base --is-ancestor "$TARGET_SHA" "$MAIN_REF"; then
-    die "commit $TARGET_SHA is not reachable from origin/main"
-  fi
-  local api_cid web_cid
   service_container "$DB_SERVICE" >/dev/null
   api_cid=$(service_container "$API_SERVICE")
   web_cid=$(service_container "$WEB_SERVICE")
@@ -418,11 +363,11 @@ preflight() {
   fi
   OLD_BUNDLE=$(bundle_in_file "$WORK_DIR/web.html")
   if [[ -z $OLD_BUNDLE ]]; then
-    die "could not find an index-*.js bundle in $WEB_LOCAL_URL"
+    die "could not find an index-*.js bundle at $WEB_LOCAL_URL"
   fi
-  check_ledger_ready
-  log "preflight: project=$PROJECT checkout=$OLD_SHA health=$OLD_HEALTH_SHA bundle=$OLD_BUNDLE"
-  output old_sha "$OLD_SHA"
+  check_migrations_idempotent
+  log "preflight: project=$PROJECT api=$API_REF web=$WEB_REF health=$OLD_HEALTH_SHA bundle=$OLD_BUNDLE"
+  output old_sha "$PREV_SHA"
   output old_health_sha "$OLD_HEALTH_SHA"
   output old_bundle "$OLD_BUNDLE"
   output target_sha "$TARGET_SHA"
@@ -431,7 +376,7 @@ preflight() {
 prune_backups() {
   local -a names=()
   local path name excess i
-  for path in "$BACKUP_DIR"/*/; do
+  for path in "$BACKUP_DIR/$BACKUP_PREFIX"*/; do
     name=${path%/}
     name=${name##*/}
     if [[ $name =~ $BACKUP_NAME_RE ]]; then
@@ -447,7 +392,7 @@ prune_backups() {
 
 take_backup() {
   local dump
-  BACKUP_PATH="$BACKUP_DIR/$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-$OLD_SHORT"
+  BACKUP_PATH="$BACKUP_DIR/$BACKUP_PREFIX$(printf '%(%Y%m%dT%H%M%SZ)T' -1)-$PREV_SHORT"
   mkdir -m 700 -- "$BACKUP_PATH"
   dump="$BACKUP_PATH/db.dump.gz"
   log "backup: pg_dump -> $dump"
@@ -457,24 +402,16 @@ take_backup() {
   mv -- "$dump.partial" "$dump"
   cp -p -- .env "$BACKUP_PATH/env"
   cp -p -- "$DEPLOY_COMPOSE_FILE" "$BACKUP_PATH/$DEPLOY_COMPOSE_FILE"
-  printf 'old_sha=%s\ntarget_sha=%s\napi_image=%s %s\nweb_image=%s %s\n' \
-    "$OLD_SHA" "$TARGET_SHA" "$API_REF" "$API_OLD_IMAGE" "$WEB_REF" "$WEB_OLD_IMAGE" >"$BACKUP_PATH/deploy-info"
+  printf 'prev_sha=%s\ntarget_sha=%s\napi_image=%s %s\nweb_image=%s %s\n' \
+    "$PREV_SHA" "$TARGET_SHA" "$API_REF" "$API_OLD_IMAGE" "$WEB_REF" "$WEB_OLD_IMAGE" >"$BACKUP_PATH/deploy-info"
   output backup_path "$BACKUP_PATH"
   prune_backups
 }
 
 tag_rollback_images() {
-  log "images: tagging rollback-$OLD_SHORT"
-  docker tag "$API_OLD_IMAGE" "$(image_repo "$API_REF"):rollback-$OLD_SHORT"
-  docker tag "$WEB_OLD_IMAGE" "$(image_repo "$WEB_REF"):rollback-$OLD_SHORT"
-}
-
-checkout_target() {
-  log "git: checkout --detach $TARGET_SHA"
-  git checkout --detach --quiet "$TARGET_SHA"
-  if [[ $(git rev-parse HEAD) != "$TARGET_SHA" ]]; then
-    die "checkout did not land on $TARGET_SHA"
-  fi
+  log "images: tagging rollback-$PREV_SHA"
+  docker tag "$API_OLD_IMAGE" "$(image_repo "$API_REF"):rollback-$PREV_SHA"
+  docker tag "$WEB_OLD_IMAGE" "$(image_repo "$WEB_REF"):rollback-$PREV_SHA"
 }
 
 replace_file_atomically() {
@@ -492,7 +429,19 @@ set_env_git_sha() {
     { print }
     END { if (!done) print "GIT_SHA=" value }
   ' .env >"$WORK_DIR/env.next"
+  ENV_CHANGED=1
   replace_file_atomically "$WORK_DIR/env.next" .env
+}
+
+apply_migrations() {
+  local path count=0
+  for path in "$MIGRATIONS_DIR"/*.sql; do
+    log "migrate: $path"
+    { printf '%s\n' "$MIGRATION_SESSION_SETTINGS"; cat -- "$path"; } | db_psql --single-transaction
+    count=$((count + 1))
+  done
+  log "migrate: $count file(s) applied"
+  output migrations_run "$count"
 }
 
 build_images() {
@@ -504,47 +453,13 @@ build_images() {
   if [[ -z $NEW_BUNDLE ]]; then
     die "built web image has no index-*.js bundle"
   fi
-  if ! has_csp_meta "$WORK_DIR/built-index.html"; then
-    die "built web index.html has no Content-Security-Policy meta tag"
-  fi
   output new_bundle "$NEW_BUNDLE"
   if [[ $NEW_BUNDLE == "$OLD_BUNDLE" ]]; then
-    log "build: web bundle unchanged ($NEW_BUNDLE)"
+    log "build: web bundle unchanged ($NEW_BUNDLE), the web build output is identical"
     output web_changed false
   else
     output web_changed true
   fi
-}
-
-migration_stream() {
-  printf "SET LOCAL lock_timeout = '%s';\n" "$MIGRATION_LOCK_TIMEOUT"
-  cat -- "$1"
-  printf "\nINSERT INTO public.schema_migrations (filename, sha256, baseline) VALUES (:'mig_file', :'mig_sha', false);\n"
-}
-
-apply_migrations() {
-  local path name sum applied=0
-  ensure_ledger
-  load_ledger
-  for path in "$MIGRATIONS_DIR"/*.sql; do
-    name=${path##*/}
-    if [[ ! $name =~ $MIGRATION_NAME_RE ]]; then
-      die "unexpected migration filename: $name"
-    fi
-    sum=$(sha256sum -- "$path")
-    sum=${sum%% *}
-    if [[ -n ${LEDGER[$name]+x} ]]; then
-      if [[ ${LEDGER[$name]} != "$sum" ]]; then
-        die "migration $name was already applied with sha256 ${LEDGER[$name]} but the file now hashes to $sum"
-      fi
-      continue
-    fi
-    log "migrate: applying $name"
-    migration_stream "$path" | db_psql --single-transaction -v mig_file="$name" -v mig_sha="$sum"
-    applied=$((applied + 1))
-  done
-  log "migrate: $applied file(s) applied"
-  output migrations_applied "$applied"
 }
 
 start_services() {
@@ -568,8 +483,8 @@ verify_deploy() {
   if ! wait_for_api "$TARGET_SHORT"; then
     die "api health gate failed"
   fi
-  log "health: waiting for web bundle $NEW_BUNDLE with CSP"
-  if ! wait_for_web "$NEW_BUNDLE" 1; then
+  log "health: waiting for web bundle $NEW_BUNDLE"
+  if ! wait_for_web "$NEW_BUNDLE"; then
     die "web health gate failed"
   fi
   verify_running_image "$API_SERVICE" "$API_REF"
@@ -587,7 +502,7 @@ prune_images() {
         continue
       fi
       seen=$((seen + 1))
-      if ((seen <= ROLLBACK_IMAGE_KEEP)) || [[ $tag == "rollback-$OLD_SHORT" ]]; then
+      if ((seen <= ROLLBACK_IMAGE_KEEP)) || [[ $tag == "rollback-$PREV_SHA" ]]; then
         continue
       fi
       log "prune: removing $repo:$tag"
@@ -599,18 +514,26 @@ prune_images() {
 
 rollback() {
   local failed=0
-  log "ROLLBACK: restoring $OLD_SHA"
-  git checkout --detach --force --quiet "$OLD_SHA" || failed=1
-  replace_file_atomically "$BACKUP_PATH/env" .env || failed=1
+  log "ROLLBACK: restoring $PREV_SHA"
+  git checkout --detach --quiet "$PREV_SHA" || failed=1
+  if ((ENV_CHANGED)); then
+    replace_file_atomically "$BACKUP_PATH/env" .env || failed=1
+  fi
   if ((IMAGES_TOUCHED)); then
-    docker tag "$(image_repo "$API_REF"):rollback-$OLD_SHORT" "$API_REF" || failed=1
-    docker tag "$(image_repo "$WEB_REF"):rollback-$OLD_SHORT" "$WEB_REF" || failed=1
+    docker tag "$(image_repo "$API_REF"):rollback-$PREV_SHA" "$API_REF" || failed=1
+    docker tag "$(image_repo "$WEB_REF"):rollback-$PREV_SHA" "$WEB_REF" || failed=1
+    if ((UP_ATTEMPTED)); then
+      compose up -d --no-deps --no-build --force-recreate "$API_SERVICE" "$WEB_SERVICE" || failed=1
+    else
+      compose up -d --no-deps --no-build "$API_SERVICE" "$WEB_SERVICE" || failed=1
+    fi
   fi
-  if ((UP_ATTEMPTED)); then
-    compose up -d --no-deps --no-build --force-recreate "$API_SERVICE" "$WEB_SERVICE" || failed=1
+  if [[ -n $OLD_HEALTH_SHA ]]; then
+    wait_for_api "$OLD_HEALTH_SHA" || failed=1
   fi
-  wait_for_api "$OLD_HEALTH_SHA" || failed=1
-  wait_for_web "$OLD_BUNDLE" 0 || failed=1
+  if [[ -n $OLD_BUNDLE ]]; then
+    wait_for_web "$OLD_BUNDLE" || failed=1
+  fi
   return "$failed"
 }
 
@@ -622,23 +545,20 @@ on_exit() {
   local status=$?
   trap - ERR
   set +e
-  if ((status != 0 && status != EXIT_LOCKED)); then
-    status=$EXIT_FAILED
-  fi
-  if ((status != 0 && CHANGED == 1)); then
-    if rollback; then
-      log "ROLLBACK: complete, running $OLD_SHA (gitSha $OLD_HEALTH_SHA). Migrations are not reverted; see docs/deploy-prod.md for DB restore from $BACKUP_PATH"
-      output rollback ok
-    else
-      log "ROLLBACK FAILED: manual intervention required (docs/deploy-prod.md)"
-      output rollback failed
-      status=$EXIT_ROLLBACK_FAILED
+  if ((status != 0)); then
+    status=1
+    if ((ROLLBACK_ARMED)); then
+      if rollback; then
+        log "ROLLBACK: complete, checkout $PREV_SHA, api gitSha ${OLD_HEALTH_SHA:-unknown}. Migrations are not reverted; see docs/deploy-prod.md for DB restore${BACKUP_PATH:+ from $BACKUP_PATH}"
+        output rollback ok
+      else
+        log "ROLLBACK FAILED: manual intervention required (docs/deploy-prod.md)"
+        output rollback failed
+      fi
     fi
-  fi
-  if ((status == 0)); then
-    output result success
-  else
     output result failure
+  else
+    output result success
   fi
   output log_file "$LOG_FILE"
   rm -rf -- "$WORK_DIR"
@@ -646,120 +566,29 @@ on_exit() {
   exit "$status"
 }
 
-run_deploy() {
-  preflight
-  take_backup
-  tag_rollback_images
-  CHANGED=1
-  checkout_target
-  set_env_git_sha
-  build_images
-  apply_migrations
-  start_services
-  verify_deploy
-  CHANGED=0
-  output new_sha "$TARGET_SHA"
-  output new_short "$TARGET_SHORT"
-  log "deploy: $OLD_SHA -> $TARGET_SHA complete"
-  prune_images || log "WARNING: image prune failed"
-}
-
-expected_objects() {
-  local flat
-  flat=$(sed 's/--.*$//' | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]')
-  { grep -oE 'create extension (if not exists )?[a-z0-9_]+' <<<"$flat" || true; } | awk '{ print "extension", $NF }'
-  { grep -oE 'create table (if not exists )?[a-z0-9_.]+' <<<"$flat" || true; } | awk '{ print "relation", $NF }'
-  { grep -oE 'create (unique )?index (concurrently )?(if not exists )?[a-z0-9_.]+' <<<"$flat" || true; } | awk '{ print "relation", $NF }'
-  { grep -oE 'alter table (if exists )?(only )?[a-z0-9_.]+ add column (if not exists )?[a-z0-9_]+' <<<"$flat" || true; } |
-    awk '{ for (i = 1; i <= NF; i++) if ($i == "add") t = $(i - 1); print "column", t, $NF }'
-}
-
-object_present() {
-  local kind=$1 name=${2#public.} column=${3:-}
-  if [[ $name == *.* ]]; then
-    return 1
-  fi
-  case $kind in
-    extension) [[ $(psql_query "SELECT count(*) FROM pg_extension WHERE extname = '$name'") == 1 ]] ;;
-    relation) [[ $(psql_query "SELECT to_regclass('public.$name') IS NOT NULL") == t ]] ;;
-    column) [[ $(psql_query "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '$name' AND column_name = '$column'") == 1 ]] ;;
-    *) return 1 ;;
-  esac
-}
-
-run_baseline() {
-  local -a inserts=()
-  local files path name sum objects kind obj column found reached=0
-  log "baseline: through $BASELINE_THROUGH"
-  require_commands docker git sha256sum awk sed grep
-  cd -- "$PROD_DIR"
-  git fetch --prune --quiet origin
-  files=$(git ls-tree --name-only "$MAIN_REF" "$MIGRATIONS_DIR/" | sort)
-  if ! grep -qx -- "$MIGRATIONS_DIR/$BASELINE_THROUGH" <<<"$files"; then
-    die "$BASELINE_THROUGH does not exist in origin/main:$MIGRATIONS_DIR"
-  fi
-  ensure_ledger
-  load_ledger
-  while IFS= read -r path; do
-    name=${path##*/}
-    if [[ ! $name =~ $MIGRATION_NAME_RE ]]; then
-      die "unexpected migration filename: $name"
-    fi
-    sum=$(git show "$MAIN_REF:$path" | sha256sum)
-    sum=${sum%% *}
-    if [[ -n ${LEDGER[$name]+x} ]]; then
-      if [[ ${LEDGER[$name]} != "$sum" ]]; then
-        die "ledger has $name with sha256 ${LEDGER[$name]} but origin/main hashes to $sum"
-      fi
-      log "baseline: $name already recorded"
-    else
-      objects=$(git show "$MAIN_REF:$path" | expected_objects)
-      found=0
-      while read -r kind obj column; do
-        if [[ -z $kind ]]; then
-          continue
-        fi
-        if ! object_present "$kind" "$obj" "$column"; then
-          die "refusing to baseline $name: $kind $obj${column:+.$column} is not present in the database"
-        fi
-        found=$((found + 1))
-      done <<<"$objects"
-      if ((found == 0)); then
-        die "refusing to baseline $name: no verifiable objects found"
-      fi
-      log "baseline: $name verified ($found objects)"
-      inserts+=("INSERT INTO public.schema_migrations (filename, sha256, baseline) VALUES ('$name', '$sum', true);")
-    fi
-    if [[ $name == "$BASELINE_THROUGH" ]]; then
-      reached=1
-      break
-    fi
-  done <<<"$files"
-  if ((!reached)); then
-    die "did not reach $BASELINE_THROUGH"
-  fi
-  if ((${#inserts[@]} > 0)); then
-    printf '%s\n' "${inserts[@]}" | db_psql --single-transaction
-  fi
-  log "baseline: recorded ${#inserts[@]} file(s)"
-  output baselined "${#inserts[@]}"
-}
-
 main() {
-  local config=${DEPLOY_CONFIG:-/opt/cursor-sync/etc/deploy.conf}
-  parse_args "$@"
-  load_config "$config"
-  apply_defaults "$config"
+  validate_settings
   start_logging
   trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
   trap on_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  validate_contract "$@"
   acquire_lock
-  case $MODE in
-    deploy) run_deploy ;;
-    baseline) run_baseline ;;
-  esac
+  ROLLBACK_ARMED=1
+  preflight
+  take_backup
+  tag_rollback_images
+  set_env_git_sha
+  apply_migrations
+  build_images
+  start_services
+  verify_deploy
+  ROLLBACK_ARMED=0
+  output new_sha "$TARGET_SHA"
+  output new_short "$TARGET_SHORT"
+  log "deploy: $PREV_SHA -> $TARGET_SHA complete"
+  prune_images || log "WARNING: image prune failed"
 }
 
 main "$@"

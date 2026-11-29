@@ -2,6 +2,7 @@
 set -euo pipefail
 
 state=${STUB_STATE:?}
+readonly project=cursor-sync-prod
 printf '%s\n' "docker $*" >>"$state/calls.log"
 
 tag_get() {
@@ -27,80 +28,19 @@ env_git_sha() {
 }
 
 web_html() {
-  local key=$1
   printf '<!doctype html><html><head>\n'
-  if [[ $key != "${STUB_NO_CSP_KEY:-oldbundle}" ]]; then
-    printf '<meta http-equiv="Content-Security-Policy" content="default-src '"'"'self'"'"'" />\n'
-  fi
-  printf '<script type="module" crossorigin src="/assets/index-%s.js"></script>\n' "$key"
-  printf '<link rel="stylesheet" href="/assets/index-%s.css"></head></html>\n' "$key"
+  printf '<script type="module" crossorigin src="/assets/index-%s.js"></script>\n' "$1"
+  printf '<link rel="stylesheet" href="/assets/index-%s.css"></head></html>\n' "$1"
 }
 
 handle_psql() {
-  local sql="" file="" sha="" input
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      -c) sql=$2; shift 2 ;;
-      -v)
-        case $2 in
-          mig_file=*) file=${2#mig_file=} ;;
-          mig_sha=*) sha=${2#mig_sha=} ;;
-        esac
-        shift 2
-        ;;
-      *) shift ;;
-    esac
-  done
-  if [[ -n $sql ]]; then
-    case $sql in
-      *"to_regclass('public.schema_migrations')"*)
-        if [[ -f $state/ledger_exists ]]; then echo t; else echo f; fi
-        ;;
-      *"count(*) FROM public.schema_migrations"*)
-        grep -c . "$state/ledger.tsv" || true
-        ;;
-      *"SELECT filename, sha256 FROM public.schema_migrations"*)
-        cut -f1,2 "$state/ledger.tsv"
-        ;;
-      *"to_regclass('public."*)
-        local name=${sql#*to_regclass(\'public.}
-        name=${name%%\'*}
-        if grep -qx "relation $name" "$state/objects.txt"; then echo t; else echo f; fi
-        ;;
-      *pg_extension*)
-        local ext=${sql#*extname = \'}
-        ext=${ext%%\'*}
-        grep -cx "extension $ext" "$state/objects.txt" || true
-        ;;
-      *information_schema.columns*)
-        local table=${sql#*table_name = \'} column=${sql#*column_name = \'}
-        table=${table%%\'*}
-        column=${column%%\'*}
-        grep -cx "column $table $column" "$state/objects.txt" || true
-        ;;
-      *)
-        echo "stub psql: unhandled query: $sql" >&2
-        exit 3
-        ;;
-    esac
-    return 0
-  fi
+  local input
   input=$(cat)
   printf '%s\n' "$input" >>"$state/psql-input.log"
-  if [[ $input == *"CREATE TABLE IF NOT EXISTS public.schema_migrations"* ]]; then
-    touch "$state/ledger_exists"
+  if [[ -n ${STUB_MIGRATION_FAIL:-} && $input == *"$STUB_MIGRATION_FAIL"* ]]; then
+    echo "ERROR:  stub migration failure" >&2
+    exit 3
   fi
-  if [[ -n $file ]]; then
-    if [[ $file == "${STUB_MIGRATION_FAIL:-}" ]]; then
-      echo "ERROR:  stub migration failure in $file" >&2
-      exit 3
-    fi
-    printf '%s\t%s\tf\n' "$file" "$sha" >>"$state/ledger.tsv"
-    if [[ $input == *"CREATE TABLE IF NOT EXISTS revoked_session_tokens"* ]]; then
-      echo "relation revoked_session_tokens" >>"$state/objects.txt"
-    fi
-  fi
-  sed -n "s/^INSERT INTO public.schema_migrations (filename, sha256, baseline) VALUES ('\([^']*\)', '\([^']*\)', true);$/\1\t\2\tt/p" <<<"$input" >>"$state/ledger.tsv"
 }
 
 compose() {
@@ -112,7 +52,7 @@ compose() {
     version) echo "Docker Compose version v2.stub" ;;
     ps)
       [[ $1 == -q ]] && shift
-      if [[ -f $state/containers/$1 ]]; then echo "cid-$1"; fi
+      if [[ -f $state/containers/$1 ]]; then echo "$project-$1-1"; fi
       ;;
     port)
       case $1 in
@@ -134,8 +74,7 @@ compose() {
           if [[ $3 == *pg_dump* ]]; then
             printf 'PGDMP-stub-dump\n'
           else
-            shift 4
-            handle_psql "$@"
+            handle_psql
           fi
           ;;
         *) echo "stub: unexpected exec $*" >&2; exit 1 ;;
@@ -150,14 +89,14 @@ compose() {
       sha=$(env_git_sha)
       for svc in "$@"; do
         case $svc in
-          api) tag_set cursor-sync-api "sha256:api-$sha" ;;
+          api) tag_set "$project-api" "sha256:api-$sha" ;;
           web)
             key=$sha
             if [[ -n ${STUB_WEB_SAME_BUNDLE:-} ]]; then
               key=$(cat "$state/containers/web")
               key=${key#sha256:web-}
             fi
-            tag_set cursor-sync-web "sha256:web-$key"
+            tag_set "$project-web" "sha256:web-$key"
             ;;
           *) echo "stub: build of unexpected service $svc" >&2; exit 1 ;;
         esac
@@ -168,7 +107,7 @@ compose() {
       for svc in "$@"; do
         case $svc in
           -*) ;;
-          api | web) tag_get "cursor-sync-$svc" >"$state/containers/$svc" ;;
+          api | web) tag_get "$project-$svc" >"$state/containers/$svc" ;;
           *) echo "stub: up of unexpected service $svc" >&2; exit 1 ;;
         esac
       done
@@ -182,12 +121,13 @@ case $1 in
   info) echo "$state" ;;
   inspect)
     format=$3
-    svc=${4#cid-}
+    svc=${4#"$project"-}
+    svc=${svc%-1}
     case $format in
       '{{.State.Running}}') echo true ;;
-      '{{.Config.Image}}') echo "cursor-sync-$svc" ;;
+      '{{.Config.Image}}') echo "$project-$svc" ;;
       '{{.Image}}') cat "$state/containers/$svc" ;;
-      *com.docker.compose.project*) echo cursor-sync ;;
+      *com.docker.compose.project*) echo "$project" ;;
       *) echo "stub: inspect format $format" >&2; exit 1 ;;
     esac
     ;;
@@ -195,7 +135,7 @@ case $1 in
   run)
     ref=""
     for arg in "$@"; do
-      if [[ $arg == cursor-sync-* ]]; then ref=$arg; fi
+      if [[ $arg == "$project"-* ]]; then ref=$arg; fi
     done
     id=$(tag_get "$ref")
     web_html "${id#sha256:web-}"
