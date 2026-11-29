@@ -16,7 +16,7 @@ At the time of writing, production `HEAD` is `c126503` and `origin/main` in the 
 | Who | What |
 | --- | --- |
 | GitHub Actions (`.github/workflows/deploy-prod.yml`) | Deploys `github.sha` of a run on `main`, runs the gates, waits for approval of the `production-contabo` environment, then runs exactly one remote command (below). Afterwards it maps the exit code to a message, runs the public smoke test and writes the job summary. |
-| DevOps wrapper `/home/marcelo/.local/bin/cursor-sync-deploy` (owned by DevOps, **not in this repo**) | SSH forced command for the deploy key (`command="...",restrict`). Parses `deploy <40-hex sha>`, takes its own `flock`, `cd`s to the prod dir, records `PREV_SHA=$(git rev-parse HEAD)`, runs `git fetch origin main`, verifies the SHA is on `origin/main` and contains `scripts/deploy-prod.sh`, runs `git checkout --detach <sha>`, then `exec env PREV_SHA=... DEPLOY_SHA=<sha> DEPLOY_LOG=... bash scripts/deploy-prod.sh <sha>`. |
+| DevOps wrapper `/home/marcelo/.local/bin/cursor-sync-deploy` (owned by DevOps, **not in this repo**) | SSH forced command for the deploy key (`command="... prod",restrict`; each key is pinned to one mode). For the prod key it accepts only `deploy <40-hex sha>`, takes its own `flock`, `cd`s to the prod dir, records `PREV_SHA=$(git rev-parse HEAD)`, runs `git fetch origin main`, verifies the SHA is on `origin/main` and contains `scripts/deploy-prod.sh`, runs `git checkout --detach <sha>`, then `exec env PREV_SHA=... DEPLOY_SHA=<sha> DEPLOY_LOG=... bash scripts/deploy-prod.sh <sha>`. |
 | `scripts/deploy-prod.sh <sha>` (this repo, at the target commit) | Contract checks, preflight (including the migration plan), backup, rollback tags, `GIT_SHA` in `.env`, guarded `db/init` files, build, `up`, health gate. On any failure after its contract checks, it rolls back. It never fetches or checks out the target itself. |
 
 The exact remote command:
@@ -66,7 +66,14 @@ The workflow reports the SSH exit code and its message in the job summary and as
 
 ### Reference wrapper (reference only, DevOps owns the real one)
 
-This copy is **reference only**. It shows the behaviour `deploy-prod.sh` relies on. It is not installed from this repo; the real wrapper is DevOps-owned at `/home/marcelo/.local/bin/cursor-sync-deploy`.
+This copy is **reference only**. It shows the behaviour `deploy-prod.sh` and `deploy-staging.sh` rely on. It is not installed from this repo; the real wrapper is DevOps-owned at `/home/marcelo/.local/bin/cursor-sync-deploy`.
+
+The wrapper pins each SSH key to one mode through the forced command in `marcelo`'s `authorized_keys`. The prod key may only send `deploy <sha>` and the staging key may only send `deploy-staging <sha>`; anything else is exit `64`:
+
+```text
+command="/home/marcelo/.local/bin/cursor-sync-deploy prod",restrict ssh-ed25519 AAAA...prod-key
+command="/home/marcelo/.local/bin/cursor-sync-deploy staging",restrict ssh-ed25519 AAAA...staging-key
+```
 
 <!-- reference-wrapper:begin -->
 ```bash
@@ -74,37 +81,46 @@ This copy is **reference only**. It shows the behaviour `deploy-prod.sh` relies 
 # REFERENCE ONLY: DevOps owns the real wrapper at /home/marcelo/.local/bin/cursor-sync-deploy; this copy is not installed from the repo.
 set -euo pipefail
 readonly PROD_DIR=/home/marcelo/dev/private/cursor-sync-app-prod
-readonly LOCK_FILE=/home/marcelo/.cursor-sync-deploy-wrapper.lock
+readonly STAGING_WEB_DIR=/home/marcelo/dev/private/cursor-sync-app-staging-web
+readonly LOCK_DIR=/home/marcelo
+
+case ${1:-} in
+  prod) verb=deploy dir=$PROD_DIR branch=main script=scripts/deploy-prod.sh ;;
+  staging) verb=deploy-staging dir=$STAGING_WEB_DIR branch=staging script=scripts/deploy-staging.sh ;;
+  *) echo "rejected: this key has no deploy mode" >&2; exit 64 ;;
+esac
+mode=$1
 
 request=${SSH_ORIGINAL_COMMAND:-}
-if [[ ! $request =~ ^deploy\ ([0-9a-f]{40})$ ]]; then
-  echo "rejected: expected 'deploy <40-hex sha>'" >&2
+pattern="^$verb ([0-9a-f]{40})\$"
+if [[ ! $request =~ $pattern ]]; then
+  echo "rejected: expected '$verb <40-hex sha>'" >&2
   exit 64
 fi
 sha=${BASH_REMATCH[1]}
 
-exec 9>>"$LOCK_FILE"
-flock -n 9 || { echo "another deploy is running" >&2; exit 75; }
+exec 9>>"$LOCK_DIR/.cursor-sync-deploy-wrapper-$mode.lock"
+flock -n 9 || { echo "another $mode deploy is running" >&2; exit 75; }
 
-cd "$PROD_DIR"
+cd "$dir"
 PREV_SHA=$(git rev-parse HEAD)
-git fetch --quiet origin main
-if ! git cat-file -e "$sha^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$sha" origin/main; then
-  echo "rejected: $sha is unknown or not on origin/main" >&2
+git fetch --quiet origin "$branch"
+if ! git cat-file -e "$sha^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$sha" "origin/$branch"; then
+  echo "rejected: unknown sha or not on the deploy branch" >&2
   exit 65
 fi
-if ! git cat-file -e "$sha:scripts/deploy-prod.sh" 2>/dev/null; then
-  echo "rejected: $sha has no scripts/deploy-prod.sh" >&2
+if ! git cat-file -e "$sha:$script" 2>/dev/null; then
+  echo "rejected: $sha has no $script" >&2
   exit 66
 fi
 git checkout --quiet --detach "$sha"
 mkdir -p "$HOME/deploy-logs"
-DEPLOY_LOG="$HOME/deploy-logs/$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:7}.log"
-exec env PREV_SHA="$PREV_SHA" DEPLOY_SHA="$sha" DEPLOY_LOG="$DEPLOY_LOG" bash scripts/deploy-prod.sh "$sha"
+DEPLOY_LOG="$HOME/deploy-logs/$(date -u +%Y%m%dT%H%M%SZ)-$mode-${sha:0:7}.log"
+exec env PREV_SHA="$PREV_SHA" DEPLOY_SHA="$sha" DEPLOY_LOG="$DEPLOY_LOG" DEPLOY_MODE="$mode" bash "$script" "$sha"
 ```
 <!-- reference-wrapper:end -->
 
-The `scripts/deploy-prod.sh` existence check (exit `66`) matters. Without it, a SHA that predates this pipeline (for example the current production commit `c126503`) would be checked out and then `exec` would fail, leaving the checkout moved with no rollback.
+`deploy-prod.sh` ignores `DEPLOY_MODE`; `deploy-staging.sh` requires `DEPLOY_MODE=staging`. The deploy script existence check (exit `66`) matters. Without it, a SHA that predates this pipeline (for example the current production commit `c126503`) would be checked out and then `exec` would fail, leaving the checkout moved with no rollback.
 
 ## What `scripts/deploy-prod.sh <sha>` does
 
@@ -212,6 +228,49 @@ Current files, idempotency verified by running each twice against PostgreSQL 16:
 
 Rules for new files (DBA-owned): additive, idempotent DDL, plus a map entry for every table, index and column the file creates (`tests/deploy` fails if one is missing). No `CREATE INDEX CONCURRENTLY` and nothing else that cannot run inside a transaction. The automatic rollback never reverts the database.
 
+## Staging web deploy
+
+Only the staging **web** container is deployed automatically. The staging API remains a manual deploy for now.
+
+| Item | Value |
+| --- | --- |
+| Workflow | `.github/workflows/deploy-staging.yml`: `push` to `staging` and `workflow_dispatch` without inputs, every job skipped unless the run is on `refs/heads/staging`. Target is the full 40-hex `github.sha`, validated as a commit reachable from `origin/staging`. |
+| Gates | `api-tests` (reusable `api-tests.yml` at the target) and `web-build` with `VITE_API_URL=https://api-staging.cursor-sync.com`. |
+| Environment | `staging-contabo` with its own deploy key, under the same secret names as prod: `CONTABO_SSH_KEY`, `CONTABO_HOST`, `CONTABO_PORT`, `CONTABO_USER`, `CONTABO_KNOWN_HOSTS`. Concurrency group `deploy-staging-web` (never cancelled), `permissions: contents: read`, pinned actions. |
+| Remote command | `ssh -i <key> -p "$CONTABO_PORT" -o UserKnownHostsFile=<known_hosts> -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "$CONTABO_USER@$CONTABO_HOST" "deploy-staging <40-hex sha>"`. The staging key is pinned to `deploy-staging` by the wrapper. |
+| Checkout | `/home/marcelo/dev/private/cursor-sync-app-staging-web`, detached at the target by the wrapper. |
+| Compose | `docker compose -p cursor-sync-staging-web -f compose.staging-web.yml`. `compose.staging-web.yml` is host-local and untracked (it bakes `VITE_API_URL=https://api-staging.cursor-sync.com` into the web build); it is never added to this repo. |
+| Port | The `web` service publishes container port 80 on exactly `127.0.0.1:3130`. |
+
+`scripts/deploy-staging.sh <sha>` runs as `marcelo` with no sudo and no TTY:
+
+1. **Contract checks (exit `10`, or `11` for its lock `~/.cursor-sync-deploy-staging-web.lock`):** the argument is 40-hex, `DEPLOY_MODE=staging`, `DEPLOY_SHA == <sha>`, `PREV_SHA` is a 40-hex commit, `HEAD == DEPLOY_SHA`, `compose.staging-web.yml` exists. Logs append to `DEPLOY_LOG` (else `~/deploy-logs/`).
+2. **Preflight:** exactly one running `web` container in the project, its `Config.Image` is one of `docker compose config --images`, the port binding is exactly `127.0.0.1:3130`, and the currently served `index-*.js` is recorded from `http://127.0.0.1:3130/`.
+3. `docker tag <running web image id> <repo>:rollback-$PREV_SHA` (by default `cursor-sync-staging-web-web:rollback-$PREV_SHA`).
+4. `docker compose -p cursor-sync-staging-web -f compose.staging-web.yml build web`, then `... up -d --no-deps web`.
+5. Polls `http://127.0.0.1:3130/` until it serves an `index-*.js` different from the recorded one, within `HEALTH_TIMEOUT_SECONDS` (default `180`).
+
+On any failure after the contract checks it rolls back: `git checkout --detach $PREV_SHA`, `docker tag <repo>:rollback-$PREV_SHA <compose image ref>`, `up -d --no-deps --no-build [--force-recreate] web` (`--no-build` so the retagged image is used, `--force-recreate` once `up` has run), waits for the old bundle, then exits `1` (`rollback=ok`) or `3` (`rollback=failed`). It never fetches, never touches the API, the database or `.env`, and runs no migrations.
+
+Exit codes are the same as prod (`0`, `1`, `3`, `10`, `11` from the script; `64`, `65`, `66`, `75` from the wrapper; `255` from ssh) and the workflow maps them to job-summary messages. On staging, `65` reads "unknown sha or not on the deploy branch".
+
+Known limits:
+
+- Because success requires a **new** bundle, a push to `staging` that leaves the web build output identical (API-only or docs-only change, or a redeploy of the same commit) fails the new-bundle check and rolls back with exit `1`.
+- Staging rollback tags and dangling images are not pruned automatically. List them with `docker image ls --filter 'reference=cursor-sync-staging-web-web:rollback-*'`.
+
+Emergency rollback on the VPS as `marcelo`:
+
+```bash
+cd /home/marcelo/dev/private/cursor-sync-app-staging-web
+OLD=<previous full sha>
+git checkout --detach "$OLD"
+docker tag "cursor-sync-staging-web-web:rollback-$OLD" cursor-sync-staging-web-web
+docker compose -p cursor-sync-staging-web -f compose.staging-web.yml up -d --no-deps --no-build --force-recreate web
+```
+
+Staging one-time setup (DevOps): clone the repo into the staging web dir, place `compose.staging-web.yml` there (web build arg `VITE_API_URL: https://api-staging.cursor-sync.com`, `ports: ["127.0.0.1:3130:80"]`, no digest-pinned image), start it once with `-p cursor-sync-staging-web`, add the staging key with `command="/home/marcelo/.local/bin/cursor-sync-deploy staging",restrict`, and create the `staging-contabo` environment (deployment branch `staging` only) with the five `CONTABO_*` secrets.
+
 ## One-time setup (DevOps)
 
 1. **Wrapper:** install `/home/marcelo/.local/bin/cursor-sync-deploy` with the behaviour and exit codes of the reference above.
@@ -227,7 +286,7 @@ Rules for new files (DBA-owned): additive, idempotent DDL, plus a map entry for 
    - Do not pin `api`/`web` images by digest.
 4. **Deploy key:**
    - Generate an ed25519 key pair offline: `ssh-keygen -t ed25519 -N '' -C cursor-sync-deploy@github-actions -f cursor_sync_deploy`.
-   - Add the public key to `marcelo`'s `authorized_keys` as `command="/home/marcelo/.local/bin/cursor-sync-deploy",restrict ssh-ed25519 AAAA...`.
+   - Add the public key to `marcelo`'s `authorized_keys` as `command="/home/marcelo/.local/bin/cursor-sync-deploy prod",restrict ssh-ed25519 AAAA...`.
 5. **Host key:** build the `CONTABO_KNOWN_HOSTS` line on the VPS from its own host key file, not with `ssh-keyscan`. The host part must match `CONTABO_HOST` exactly as the workflow uses it.
    - Port 22: `awk -v h="$HOST" '{ print h, $1, $2 }' /etc/ssh/ssh_host_ed25519_key.pub`
    - Any other port: `awk -v h="[$HOST]:$PORT" '{ print h, $1, $2 }' /etc/ssh/ssh_host_ed25519_key.pub`
@@ -297,9 +356,9 @@ The committed `apps/web/nginx.conf` is a stale copy without security headers. It
 ## Local checks
 
 ```bash
-shellcheck -x scripts/*.sh tests/deploy/stubs/*
+shellcheck -x scripts/*.sh tests/deploy/stubs/* tests/deploy/stubs-staging/*
 actionlint
 bats tests/deploy
 ```
 
-`tests/deploy` builds fixture git repositories: a local bare `origin` whose first release has `db/init` `001`-`004` and no `scripts/`, like `c126503`. Each test simulates the wrapper (fetch, then checkout of the target, then `env PREV_SHA=... DEPLOY_SHA=... DEPLOY_LOG=... bash scripts/deploy-prod.sh <sha>`) and runs the script against PATH shims for `docker` and `curl`, which simulate the `cursor-sync-prod` compose project, the Postgres catalog used by the prechecks, and the health endpoints.
+`tests/deploy` builds fixture git repositories: a local bare `origin` whose first release has `db/init` `001`-`004` and no `scripts/`, like `c126503`. Each test simulates the wrapper (fetch, then checkout of the target, then `env PREV_SHA=... DEPLOY_SHA=... DEPLOY_LOG=... bash scripts/deploy-prod.sh <sha>`) and runs the script against PATH shims for `docker` and `curl`, which simulate the `cursor-sync-prod` compose project, the Postgres catalog used by the prechecks, and the health endpoints. `tests/deploy/deploy-staging.bats` does the same for `scripts/deploy-staging.sh` on a `staging` branch, with `tests/deploy/stubs-staging/docker` simulating the `cursor-sync-staging-web` project (web only) ahead of the shared `curl` shim.
