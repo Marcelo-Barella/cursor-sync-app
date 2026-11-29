@@ -63,7 +63,9 @@ compose() {
     up)
       [[ ${*: -1} == web ]] || { echo "stub: up of unexpected services $*" >&2; exit 1; }
       touch "$state/up_called"
-      tag_get "$ref" >"$state/containers/web"
+      if [[ -z ${STUB_UP_NOOP:-} ]]; then
+        tag_get "$ref" >"$state/containers/web"
+      fi
       ;;
     *) echo "stub: unsupported compose subcommand $sub" >&2; exit 1 ;;
   esac
@@ -81,5 +83,14 @@ case $1 in
     esac
     ;;
   tag) tag_set "$3" "$(resolve_image "$2")" ;;
+  run)
+    [[ $* == "run --rm --network none --entrypoint cat $ref /usr/share/nginx/html/index.html" ]] || { echo "stub: run $*" >&2; exit 1; }
+    id=$(tag_get "$ref")
+    printf '<!doctype html><html><head><script type="module" crossorigin src="/assets/index-%s.js"></script></head></html>\n' "${id#sha256:web-}"
+    ;;
+  image)
+    [[ $* == "image inspect --format {{.Id}} $ref" ]] || { echo "stub: image $*" >&2; exit 1; }
+    tag_get "$ref"
+    ;;
   *) echo "stub: unsupported docker command $1" >&2; exit 1 ;;
 esac

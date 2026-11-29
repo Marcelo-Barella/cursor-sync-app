@@ -247,17 +247,16 @@ Only the staging **web** container is deployed automatically. The staging API re
 1. **Contract checks (exit `10`, or `11` for its lock `~/.cursor-sync-deploy-staging-web.lock`):** the argument is 40-hex, `DEPLOY_MODE=staging`, `DEPLOY_SHA == <sha>`, `PREV_SHA` is a 40-hex commit, `HEAD == DEPLOY_SHA`, `compose.staging-web.yml` exists. Logs append to `DEPLOY_LOG` (else `~/deploy-logs/`).
 2. **Preflight:** exactly one running `web` container in the project, its `Config.Image` is one of `docker compose config --images`, the port binding is exactly `127.0.0.1:3130`, and the currently served `index-*.js` is recorded from `http://127.0.0.1:3130/`.
 3. `docker tag <running web image id> <repo>:rollback-$PREV_SHA` (by default `cursor-sync-staging-web-web:rollback-$PREV_SHA`).
-4. `docker compose -p cursor-sync-staging-web -f compose.staging-web.yml build web`, then `... up -d --no-deps web`.
-5. Polls `http://127.0.0.1:3130/` until it serves an `index-*.js` different from the recorded one, within `HEALTH_TIMEOUT_SECONDS` (default `180`).
+4. `docker compose -p cursor-sync-staging-web -f compose.staging-web.yml build web`, then reads the bundle name from the built image (`docker run --rm --network none --entrypoint cat <web image> /usr/share/nginx/html/index.html`), then `... up -d --no-deps web`.
+5. Polls `http://127.0.0.1:3130/` until it serves the bundle from the freshly built image, within `HEALTH_TIMEOUT_SECONDS` (default `180`), then checks that the `web` container runs the freshly built image ID.
+
+This is the same bundle rule as prod. The served bundle may equal the previous one when the web build output is identical (an API-only or docs-only change, or a redeploy of the same commit); that passes and is reported as `web_changed=false`.
 
 On any failure after the contract checks it rolls back: `git checkout --detach $PREV_SHA`, `docker tag <repo>:rollback-$PREV_SHA <compose image ref>`, `up -d --no-deps --no-build [--force-recreate] web` (`--no-build` so the retagged image is used, `--force-recreate` once `up` has run), waits for the old bundle, then exits `1` (`rollback=ok`) or `3` (`rollback=failed`). It never fetches, never touches the API, the database or `.env`, and runs no migrations.
 
 Exit codes are the same as prod (`0`, `1`, `3`, `10`, `11` from the script; `64`, `65`, `66`, `75` from the wrapper; `255` from ssh) and the workflow maps them to job-summary messages. On staging, `65` reads "unknown sha or not on the deploy branch".
 
-Known limits:
-
-- Because success requires a **new** bundle, a push to `staging` that leaves the web build output identical (API-only or docs-only change, or a redeploy of the same commit) fails the new-bundle check and rolls back with exit `1`.
-- Staging rollback tags and dangling images are not pruned automatically. List them with `docker image ls --filter 'reference=cursor-sync-staging-web-web:rollback-*'`.
+Staging rollback tags and dangling images are not pruned automatically. List them with `docker image ls --filter 'reference=cursor-sync-staging-web-web:rollback-*'`.
 
 Emergency rollback on the VPS as `marcelo`:
 

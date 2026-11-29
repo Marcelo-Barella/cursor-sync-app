@@ -131,7 +131,7 @@ jobs:
           ssh -i "$ssh_dir/id_deploy" -p "$CONTABO_PORT" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "$CONTABO_USER@$CONTABO_HOST" "deploy-staging $TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
           case $status in
             0) message="staging web deploy succeeded" ;;
-            1) message="deploy-staging.sh: failed in preflight, the build/up or the new-bundle check, and was rolled back to the previous release" ;;
+            1) message="deploy-staging.sh: failed in preflight, the build/up or the served-bundle check, and was rolled back to the previous release" ;;
             3) message="deploy-staging.sh: deploy failed AND the automatic rollback failed; manual intervention required (docs/deploy-prod.md, staging web)" ;;
             10) message="deploy-staging.sh: refused its inputs (settings, DEPLOY_MODE, DEPLOY_SHA, PREV_SHA, HEAD or compose.staging-web.yml check) before any change; the wrapper's checkout of the target remains" ;;
             11) message="deploy-staging.sh: another deploy-staging.sh run holds the deploy lock; nothing was modified" ;;
@@ -154,7 +154,7 @@ jobs:
         if: always() && steps.deploy.outcome != 'skipped'
         run: |
           touch "$RUNNER_TEMP/deploy.log"
-          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_bundle|target_sha|new_bundle|new_sha|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_bundle|target_sha|new_bundle|web_changed|new_sha|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
 
       - name: Job summary
         if: always()
@@ -163,6 +163,7 @@ jobs:
           NEW_SHA: ${{ steps.result.outputs.new_sha }}
           OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
           NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
           ROLLBACK: ${{ steps.result.outputs.rollback }}
           RESULT: ${{ steps.result.outputs.result }}
           SERVER_LOG: ${{ steps.result.outputs.log_file }}
@@ -181,7 +182,7 @@ jobs:
             echo "| Previous checkout SHA | \`${OLD_SHA:-n/a}\` |"
             echo "| Deployed SHA | \`${NEW_SHA:-not deployed}\` |"
             echo "| Web bundle before | \`${OLD_BUNDLE:-n/a}\` |"
-            echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` |"
+            echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
             echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
             echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
             echo "| Server log | \`${SERVER_LOG:-n/a}\` |"

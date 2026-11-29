@@ -8,7 +8,7 @@ setup() {
   setup_staging_fixture
 }
 
-@test "staging happy path builds and starts only web and serves a new bundle" {
+@test "staging happy path builds and starts only web and serves the built bundle" {
   mkdir -p "$HOME/wrapper-logs"
   echo "wrapper: accepted deploy-staging $S2" >"$HOME/wrapper-logs/deploy-staging.log"
   staging_wrapper_deploy "$S2"
@@ -17,6 +17,7 @@ setup() {
   [[ $output == *"DEPLOY_OUTPUT exit_code=0"* ]]
   [[ $output == *"DEPLOY_OUTPUT old_bundle=index-oldbundle.js"* ]]
   [[ $output == *"DEPLOY_OUTPUT new_bundle=index-${S2:0:7}.js"* ]]
+  [[ $output == *"DEPLOY_OUTPUT web_changed=true"* ]]
   [ "$(staging_head)" = "$S2" ]
   [ "$(staging_running_web)" = "sha256:web-${S2:0:7}" ]
   [ "$(staging_tag "cursor-sync-staging-web-web:rollback-$S1")" = "sha256:web-oldbundle" ]
@@ -30,11 +31,36 @@ setup() {
   assert_web_only
 }
 
-@test "staging rolls back when no new bundle is served" {
+@test "staging passes when the built web bundle is unchanged" {
   export STUB_WEB_SAME_BUNDLE=1
   staging_wrapper_deploy "$S2"
+  [ "$status" -eq 0 ]
+  [[ $output == *"DEPLOY_OUTPUT new_bundle=index-oldbundle.js"* ]]
+  [[ $output == *"DEPLOY_OUTPUT web_changed=false"* ]]
+  [[ $output == *"DEPLOY_OUTPUT result=success"* ]]
+  [[ $output != *"rollback="* ]]
+  [ "$(staging_head)" = "$S2" ]
+  assert_web_only
+}
+
+@test "staging passes when the same sha is redeployed" {
+  staging_wrapper_deploy "$S2"
+  [ "$status" -eq 0 ]
+  staging_wrapper_deploy "$S2"
+  [ "$status" -eq 0 ]
+  [[ $output == *"DEPLOY_OUTPUT old_sha=$S2"* ]]
+  [[ $output == *"DEPLOY_OUTPUT web_changed=false"* ]]
+  [[ $output == *"DEPLOY_OUTPUT result=success"* ]]
+  [ "$(staging_head)" = "$S2" ]
+  [ "$(staging_running_web)" = "sha256:web-${S2:0:7}" ]
+  assert_web_only
+}
+
+@test "staging rolls back when the served bundle is not the built one" {
+  export STUB_UP_NOOP=1
+  staging_wrapper_deploy "$S2"
   [ "$status" -eq 1 ]
-  [[ $output == *"web did not serve a new index-*.js"* ]]
+  [[ $output == *"web did not serve the built bundle index-${S2:0:7}.js"* ]]
   [[ $output == *"DEPLOY_OUTPUT rollback=ok"* ]]
   [[ $output == *"DEPLOY_OUTPUT exit_code=1"* ]]
   [ "$(staging_head)" = "$S1" ]

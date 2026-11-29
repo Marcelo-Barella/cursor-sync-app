@@ -78,7 +78,7 @@ assert_staging_refused_before_change() {
 }
 
 assert_web_only() {
-  local allowed='^(curl -fsS --max-time 5 -o [^ ]+ -- http://127\.0\.0\.1:3130/|docker (compose version|compose -p cursor-sync-staging-web -f compose\.staging-web\.yml (config --images|ps -q web|port web 80|build web|up -d --no-deps( --no-build)?( --force-recreate)? web)|inspect --format [^ ]+ cursor-sync-staging-web-web-1|tag [^ ]+ cursor-sync-staging-web-web(:rollback-[0-9a-f]{40})?))$'
+  local allowed='^(curl -fsS --max-time 5 -o [^ ]+ -- http://127\.0\.0\.1:3130/|docker (compose version|compose -p cursor-sync-staging-web -f compose\.staging-web\.yml (config --images|ps -q web|port web 80|build web|up -d --no-deps( --no-build)?( --force-recreate)? web)|inspect --format [^ ]+ cursor-sync-staging-web-web-1|run --rm --network none --entrypoint cat cursor-sync-staging-web-web /usr/share/nginx/html/index\.html|image inspect --format \{\{\.Id\}\} cursor-sync-staging-web-web|tag [^ ]+ cursor-sync-staging-web-web(:rollback-[0-9a-f]{40})?))$'
   if grep -Ev "$allowed" "$STUB_STATE/calls.log"; then
     printf 'calls outside the staging web scope (above)\n' >&2
     return 1

@@ -9,6 +9,7 @@ readonly COMPOSE_PROJECT=cursor-sync-staging-web
 readonly COMPOSE_FILE=compose.staging-web.yml
 readonly WEB_SERVICE=web
 readonly WEB_CONTAINER_PORT=80
+readonly WEB_INDEX_PATH=/usr/share/nginx/html/index.html
 readonly HEALTH_POLL_SECONDS=2
 readonly SHA_RE='^[0-9a-f]{40}$'
 readonly LOCAL_URL_RE='^https?://[^/]+:[0-9]+$'
@@ -25,6 +26,7 @@ HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
 
 TARGET_SHA=""
 OLD_BUNDLE=""
+NEW_BUNDLE=""
 WEB_REF=""
 WEB_OLD_IMAGE=""
 LOG_FILE=""
@@ -163,11 +165,15 @@ image_with_tag() {
   fi
 }
 
+bundle_in_file() {
+  grep -oE "$BUNDLE_RE" -- "$1" | sed -n '1{s#.*/##;p;}' || true
+}
+
 served_bundle() {
   if ! curl -fsS --max-time 5 -o "$WORK_DIR/web.html" -- "$WEB_LOCAL_URL/" 2>/dev/null; then
     return 0
   fi
-  grep -oE "$BUNDLE_RE" -- "$WORK_DIR/web.html" | sed -n '1{s#.*/##;p;}' || true
+  bundle_in_file "$WORK_DIR/web.html"
 }
 
 web_container() {
@@ -222,38 +228,54 @@ build_and_start() {
   log "build: $WEB_SERVICE"
   IMAGES_TOUCHED=1
   compose build "$WEB_SERVICE"
+  docker run --rm --network none --entrypoint cat "$WEB_REF" "$WEB_INDEX_PATH" </dev/null >"$WORK_DIR/built-index.html"
+  NEW_BUNDLE=$(bundle_in_file "$WORK_DIR/built-index.html")
+  if [[ -z $NEW_BUNDLE ]]; then
+    die "built web image has no index-*.js bundle"
+  fi
+  output new_bundle "$NEW_BUNDLE"
+  if [[ $NEW_BUNDLE == "$OLD_BUNDLE" ]]; then
+    log "build: web bundle unchanged ($NEW_BUNDLE), the web build output is identical"
+    output web_changed false
+  else
+    output web_changed true
+  fi
   log "up: $WEB_SERVICE (--no-deps)"
   UP_ATTEMPTED=1
   compose up -d --no-deps "$WEB_SERVICE"
 }
 
 wait_for_bundle() {
-  local mode=$1 expected=$2 deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS)) served=""
+  local expected=$1 deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS)) served=""
   while true; do
     served=$(served_bundle)
-    if [[ $mode == new && -n $served && $served != "$expected" ]]; then
-      printf '%s\n' "$served"
-      return 0
-    fi
-    if [[ $mode == same && $served == "$expected" ]]; then
+    if [[ $served == "$expected" ]]; then
       return 0
     fi
     if ((SECONDS >= deadline)); then
-      log "web: waited for $mode bundle (reference $expected), last served ${served:-none}"
+      log "web: expected bundle $expected, last served ${served:-none}"
       return 1
     fi
     sleep "$HEALTH_POLL_SECONDS"
   done
 }
 
-verify_new_bundle() {
-  local served
-  log "health: waiting for $WEB_LOCAL_URL to serve an index-*.js other than $OLD_BUNDLE"
-  if ! served=$(wait_for_bundle new "$OLD_BUNDLE"); then
-    die "web did not serve a new index-*.js within ${HEALTH_TIMEOUT_SECONDS}s"
+verify_running_image() {
+  local cid running expected
+  cid=$(web_container)
+  running=$(docker inspect --format '{{.Image}}' "$cid")
+  expected=$(docker image inspect --format '{{.Id}}' "$WEB_REF")
+  if [[ $running != "$expected" ]]; then
+    die "'$WEB_SERVICE' runs $running, expected freshly built $expected"
   fi
-  log "health: serving $served"
-  output new_bundle "$served"
+}
+
+verify_built_bundle() {
+  log "health: waiting for $WEB_LOCAL_URL to serve the built bundle $NEW_BUNDLE"
+  if ! wait_for_bundle "$NEW_BUNDLE"; then
+    die "web did not serve the built bundle $NEW_BUNDLE within ${HEALTH_TIMEOUT_SECONDS}s"
+  fi
+  verify_running_image
 }
 
 rollback() {
@@ -269,7 +291,7 @@ rollback() {
     fi
   fi
   if [[ -n $OLD_BUNDLE ]]; then
-    wait_for_bundle same "$OLD_BUNDLE" || failed=1
+    wait_for_bundle "$OLD_BUNDLE" || failed=1
   fi
   return "$failed"
 }
@@ -320,7 +342,7 @@ main() {
   preflight
   tag_rollback_image
   build_and_start
-  verify_new_bundle
+  verify_built_bundle
   ROLLBACK_ARMED=0
   output new_sha "$TARGET_SHA"
   log "deploy-staging: $PREV_SHA -> $TARGET_SHA complete"
