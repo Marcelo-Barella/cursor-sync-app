@@ -62,6 +62,29 @@ export function parseStrictProductionApiOrigin(raw: string): string | null {
   }
 }
 
+function parseBundledBuildTimeApiOrigin(raw: string): string | null {
+  const strict = parseStrictProductionApiOrigin(raw);
+  if (strict) {
+    return strict;
+  }
+  const normalized = normalizeApiBaseUrl(raw);
+  if (!normalized) {
+    return null;
+  }
+  try {
+    const url = new URL(normalized);
+    if (
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+    ) {
+      return normalized;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function readDevApiAllowlistOrigins(): string[] {
   const raw = import.meta.env.VITE_DEV_API_ALLOWLIST;
   if (typeof raw !== "string" || !raw.trim()) {
@@ -117,7 +140,7 @@ export function isBuildTimeApiBaseConfigured(options?: {
   if (import.meta.env.DEV) {
     return normalizeApiBaseUrl(raw) !== null;
   }
-  return parseStrictProductionApiOrigin(raw) !== null;
+  return parseBundledBuildTimeApiOrigin(raw) !== null;
 }
 
 function readAllowedStoredDevOverride(
@@ -150,7 +173,7 @@ function resolveBundledApiBase(
         return devOrigin;
       }
     } else {
-      const productionOrigin = parseStrictProductionApiOrigin(buildTimeRaw);
+      const productionOrigin = parseBundledBuildTimeApiOrigin(buildTimeRaw);
       if (productionOrigin) {
         return productionOrigin;
       }
@@ -201,7 +224,7 @@ export function getApiBaseUrlForAuth(): string | null {
     if (!buildTimeRaw) {
       return null;
     }
-    return parseStrictProductionApiOrigin(buildTimeRaw);
+    return parseBundledBuildTimeApiOrigin(buildTimeRaw);
   }
   const resolved = resolveApiBaseUrl();
   const normalized = normalizeApiBaseUrl(resolved);

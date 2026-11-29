@@ -106,6 +106,16 @@ describe("resolveApiBaseUrl", () => {
     ).toBe("https://api-staging.cursor-sync.com");
   });
 
+  it("uses build-time localhost http URL in production bundles (compose)", () => {
+    vi.stubEnv("DEV", false);
+    expect(
+      resolveApiBaseUrl({
+        buildTimeUrl: "http://localhost:8100",
+        mode: "production",
+      })
+    ).toBe("http://localhost:8100");
+  });
+
   it("ignores ?api= in production bundles", () => {
     vi.stubEnv("DEV", false);
     const storage = createMemoryStorage();
