@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${STUB_STATE:?}
+readonly project=cursor-sync-staging-web
+readonly ref=$project-web
+printf '%s\n' "docker $*" >>"$state/calls.log"
+
+tag_get() {
+  awk -F'\t' -v ref="$1" '$1 == ref { id = $2 } END { if (id == "") exit 1; print id }' "$state/tags.tsv"
+}
+
+tag_set() {
+  awk -F'\t' -v ref="$1" '$1 != ref' "$state/tags.tsv" >"$state/tags.tmp"
+  printf '%s\t%s\n' "$1" "$2" >>"$state/tags.tmp"
+  mv "$state/tags.tmp" "$state/tags.tsv"
+}
+
+resolve_image() {
+  if [[ $1 == sha256:* ]]; then
+    printf '%s\n' "$1"
+  else
+    tag_get "$1"
+  fi
+}
+
+compose() {
+  local sub key
+  if [[ $* == version ]]; then
+    echo "Docker Compose version v2.stub"
+    return 0
+  fi
+  [[ $1 == -p && $2 == "$project" && $3 == -f && $4 == compose.staging-web.yml ]] || { echo "stub: unexpected compose target $*" >&2; exit 1; }
+  shift 4
+  sub=$1
+  shift
+  case $sub in
+    config)
+      [[ $1 == --images ]] || { echo "stub: config $*" >&2; exit 1; }
+      echo "${STUB_COMPOSE_WEB_IMAGE:-$ref}"
+      ;;
+    ps)
+      [[ $1 == -q && $2 == web ]] || { echo "stub: ps $*" >&2; exit 1; }
+      echo "$project-web-1"
+      ;;
+    port)
+      [[ $1 == web && $2 == 80 ]] || { echo "stub: port $*" >&2; exit 1; }
+      echo "${STUB_WEB_PUBLISHED:-127.0.0.1:3130}"
+      ;;
+    build)
+      [[ $# -eq 1 && $1 == web ]] || { echo "stub: build of unexpected services $*" >&2; exit 1; }
+      if [[ -n ${STUB_BUILD_FAIL:-} ]]; then
+        echo "stub: build failed" >&2
+        exit 1
+      fi
+      key=$(git rev-parse --short=7 HEAD)
+      if [[ -n ${STUB_WEB_SAME_BUNDLE:-} ]]; then
+        key=$(cat "$state/containers/web")
+        key=${key#sha256:web-}
+      fi
+      tag_set "$ref" "sha256:web-$key"
+      ;;
+    up)
+      [[ ${*: -1} == web ]] || { echo "stub: up of unexpected services $*" >&2; exit 1; }
+      touch "$state/up_called"
+      tag_get "$ref" >"$state/containers/web"
+      ;;
+    *) echo "stub: unsupported compose subcommand $sub" >&2; exit 1 ;;
+  esac
+}
+
+case $1 in
+  compose) shift; compose "$@" ;;
+  inspect)
+    [[ $4 == "$project-web-1" ]] || { echo "stub: inspect of $4" >&2; exit 1; }
+    case $3 in
+      '{{.State.Running}}') echo true ;;
+      '{{.Config.Image}}') echo "$ref" ;;
+      '{{.Image}}') cat "$state/containers/web" ;;
+      *) echo "stub: inspect format $3" >&2; exit 1 ;;
+    esac
+    ;;
+  tag) tag_set "$3" "$(resolve_image "$2")" ;;
+  *) echo "stub: unsupported docker command $1" >&2; exit 1 ;;
+esac

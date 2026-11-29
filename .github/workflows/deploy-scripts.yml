@@ -33,7 +33,7 @@ jobs:
       - name: ShellCheck
         run: |
           shellcheck --version
-          shellcheck -x scripts/*.sh tests/deploy/stubs/*
+          shellcheck -x scripts/*.sh tests/deploy/stubs/* tests/deploy/stubs-staging/*
       - name: actionlint
         run: |
           archive="$RUNNER_TEMP/actionlint.tar.gz"
