@@ -1,0 +1,246 @@
+name: Deploy production
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".cursor/**"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA (or ref) on main to deploy. Empty deploys the commit the workflow runs on.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PUBLIC_API_URL: https://api.cursor-sync.com
+  PUBLIC_WEB_URL: https://cursor-sync.com
+
+jobs:
+  resolve:
+    name: Resolve target commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      short: ${{ steps.target.outputs.short }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: target
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          requested=${REQUESTED_REF:-$DEFAULT_SHA}
+          if [[ ! $requested =~ ^[A-Za-z0-9._/-]{1,200}$ ]]; then
+            echo "::error::ref contains unsupported characters"
+            exit 1
+          fi
+          sha=$(git rev-parse --verify --quiet --end-of-options "${requested}^{commit}" || git rev-parse --verify --quiet --end-of-options "origin/${requested}^{commit}" || true)
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::cannot resolve '$requested' to a commit"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$sha is not reachable from origin/main"
+            exit 1
+          fi
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >>"$GITHUB_OUTPUT"
+          echo "Deploy target: $sha"
+
+  api-tests:
+    name: API tests
+    needs: resolve
+    uses: ./.github/workflows/api-tests.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  deploy-scripts:
+    name: Deploy scripts
+    needs: resolve
+    uses: ./.github/workflows/deploy-scripts.yml
+    with:
+      ref: ${{ github.sha }}
+
+  web-build:
+    name: Web build
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Type-check and build web (tsc + vite)
+        env:
+          VITE_API_URL: ${{ env.PUBLIC_API_URL }}
+        run: npm run build -w @cursor-sync/web
+
+  deploy:
+    name: Deploy to production
+    needs: [resolve, api-tests, deploy-scripts, web-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://cursor-sync.com
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    env:
+      TARGET_SHA: ${{ needs.resolve.outputs.sha }}
+      TARGET_SHORT: ${{ needs.resolve.outputs.short }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Record public state before deploy
+        id: before
+        run: scripts/deploy-public-check.sh snapshot | tee -a "$GITHUB_OUTPUT"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          for name in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_PORT DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
+            if [[ -z ${!name} ]]; then
+              echo "::error::secret $name is not set in the production environment"
+              exit 1
+            fi
+          done
+          if [[ ! $DEPLOY_HOST =~ ^[A-Za-z0-9.:-]+$ || ! $DEPLOY_PORT =~ ^[0-9]{1,5}$ || ! $DEPLOY_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "::error::DEPLOY_HOST, DEPLOY_PORT or DEPLOY_USER has an invalid format"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/deploy-ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' >"$RUNNER_TEMP/deploy-ssh/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' >"$RUNNER_TEMP/deploy-ssh/known_hosts"
+          ssh-keygen -y -f "$RUNNER_TEMP/deploy-ssh/id_deploy" >/dev/null
+          cat >"$RUNNER_TEMP/deploy-ssh/config" <<EOF
+          Host cursor-sync-prod
+            HostName $DEPLOY_HOST
+            Port $DEPLOY_PORT
+            User $DEPLOY_USER
+            HostKeyAlias cursor-sync-prod
+            IdentityFile $RUNNER_TEMP/deploy-ssh/id_deploy
+            IdentitiesOnly yes
+            UserKnownHostsFile $RUNNER_TEMP/deploy-ssh/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            CheckHostIP no
+            BatchMode yes
+            PasswordAuthentication no
+            KbdInteractiveAuthentication no
+            PubkeyAuthentication yes
+            ForwardAgent no
+            ForwardX11 no
+            ClearAllForwardings yes
+            RequestTTY no
+            ConnectTimeout 20
+            ServerAliveInterval 30
+            ServerAliveCountMax 6
+            LogLevel ERROR
+          EOF
+
+      - name: Deploy over SSH (forced command)
+        id: deploy
+        run: |
+          if [[ ! $TARGET_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::refusing to send a non-SHA request"
+            exit 1
+          fi
+          status=0
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" cursor-sync-prod "$TARGET_SHA" </dev/null 2>&1 | tee "$RUNNER_TEMP/deploy.log" || status=$?
+          case $status in
+            0) ;;
+            1) echo "::error::deploy failed on the server and was rolled back" ;;
+            2) echo "::error::server wrapper rejected the request" ;;
+            3) echo "::error::deploy failed AND rollback failed: manual intervention required (docs/deploy-prod.md)" ;;
+            75) echo "::error::another deploy is running on the server" ;;
+            *) echo "::error::ssh/deploy exited with status $status" ;;
+          esac
+          exit "$status"
+
+      - name: Collect deploy outputs
+        id: result
+        if: always() && steps.deploy.outcome != 'skipped'
+        run: |
+          touch "$RUNNER_TEMP/deploy.log"
+          sed -nE 's/^[^ ]+ DEPLOY_OUTPUT (old_sha|old_health_sha|old_bundle|target_sha|backup_path|new_bundle|web_changed|migrations_applied|new_sha|new_short|rollback|result|log_file)=([A-Za-z0-9._/:-]*)$/\1=\2/p' "$RUNNER_TEMP/deploy.log" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Public smoke test
+        id: smoke
+        env:
+          NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          OLD_BUNDLE: ${{ steps.before.outputs.bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
+        run: scripts/deploy-public-check.sh verify "$TARGET_SHORT" "$NEW_BUNDLE" "$OLD_BUNDLE" "$WEB_CHANGED"
+
+      - name: Job summary
+        if: always()
+        env:
+          PUBLIC_SHA_BEFORE: ${{ steps.before.outputs.git_sha }}
+          PUBLIC_BUNDLE_BEFORE: ${{ steps.before.outputs.bundle }}
+          OLD_SHA: ${{ steps.result.outputs.old_sha }}
+          NEW_SHA: ${{ steps.result.outputs.new_sha }}
+          OLD_BUNDLE: ${{ steps.result.outputs.old_bundle }}
+          NEW_BUNDLE: ${{ steps.result.outputs.new_bundle }}
+          WEB_CHANGED: ${{ steps.result.outputs.web_changed }}
+          MIGRATIONS: ${{ steps.result.outputs.migrations_applied }}
+          BACKUP_PATH: ${{ steps.result.outputs.backup_path }}
+          ROLLBACK: ${{ steps.result.outputs.rollback }}
+          RESULT: ${{ steps.result.outputs.result }}
+          SERVER_LOG: ${{ steps.result.outputs.log_file }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "## Production deploy ${TARGET_SHORT}"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Requested SHA | \`${TARGET_SHA}\` |"
+            echo "| Previous checkout SHA | \`${OLD_SHA:-n/a}\` |"
+            echo "| Deployed SHA | \`${NEW_SHA:-not deployed}\` |"
+            echo "| Public gitSha before | \`${PUBLIC_SHA_BEFORE:-n/a}\` |"
+            echo "| Web bundle before | \`${OLD_BUNDLE:-${PUBLIC_BUNDLE_BEFORE:-n/a}}\` |"
+            echo "| Web bundle after | \`${NEW_BUNDLE:-n/a}\` (changed: ${WEB_CHANGED:-n/a}) |"
+            echo "| Migrations applied | ${MIGRATIONS:-n/a} |"
+            echo "| Backup path (server) | \`${BACKUP_PATH:-n/a}\` |"
+            echo "| Server deploy result | ${RESULT:-n/a} (step: ${DEPLOY_OUTCOME:-n/a}) |"
+            echo "| Automatic rollback | ${ROLLBACK:-not needed} |"
+            echo "| Public smoke test | ${SMOKE_OUTCOME:-n/a} |"
+            echo "| Server log | \`${SERVER_LOG:-n/a}\` |"
+            if [[ $SMOKE_OUTCOME == failure ]]; then
+              echo
+              echo "Public smoke failed after a successful server-side deploy. Roll back by running this workflow with ref \`${OLD_SHA}\` (see docs/deploy-prod.md)."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
